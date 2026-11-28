@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-28, standing QA/robustness review): clean sweep - CV/intake rotation, 14th lap, no new reachable bug found after extensive adversarial reading
+
+Picked CV/intake per the live rotation tally: worker/job-queue, SANRAL pack, non-SANRAL pack, compliance/reminders and discovery had all reached 14 laps (worker/SANRAL/non-SANRAL/compliance via open PRs #364/#366/#367/#363; discovery via Finding 521, merged); notify's own 13th lap had also already concluded (Finding 520, merged with PR #352). CV/intake's own PR #362 was the only area still showing an open 13th-lap marker - picked CV/intake for its 14th lap. `git fetch origin main` - HEAD `090b07e8`, unchanged throughout this pass. "Resume here" handover unchanged, untouched.
+
+Applied this window's own freshest method (Finding 521: check whether a module's documented "one bad item never fails the batch" promise actually has a `try/except` backing every write loop) to `engine/cv/process_cv_jobs.py`'s own `fail_stale_jobs()` and `poll_once()`. Confirmed, not assumed: both already wrap their own per-item writes in `try/except`, each with an explicit in-code comment naming the prior Finding (the 2026-10-29 malformed-timestamp fix, Finding 454's own write-side sibling, and the 2026-11-05 sweep naming Findings 123/126/128) - the third and final job-queue bridge confirmed fully hardened against this exact bug class, matching `process_pack_jobs.py` and `process_general_jobs.py` from the prior two laps.
+
+Read `engine/cv/extract_cv_fields.py`'s SA-ID validation/redaction (`_luhn_ok()`, `_plausible_sa_id()`, `find_and_redact_sa_ids()` - confirmed `SA_ID_RE` only ever captures digit groups, so `_luhn_ok()`'s `int(ch)` can never hit a non-digit; `_plausible_sa_id()`'s own calendar-impossible-date guard, Finding from 2026-11-08, re-verified still correct) and `normalise_date()` (Finding 510's year-only validation fix, re-verified still correct for all three precision branches). Read `engine/intake/classify_tender.py`'s `find_closing_time()` (AM/PM-to-24-hour conversion, correct at both boundaries: 12 AM -> 00:00, 12 PM -> 12:00) and `discrepancies()` (user-vs-SETUP-sheet comparison, correct). Read `engine/cv/generate_cv.py`'s `load_tender_context()` (person-to-position candidate matching, correctly returns no match rather than silently substituting the highest-scoring stranger when a person wasn't scored for a position).
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in `process_cv_jobs.py`'s batch loops (already hardened, confirmed rather than assumed - closing out the stable-pagination/per-item-isolation thread across all three job-queue bridges this window) or in `extract_cv_fields.py`/`classify_tender.py`/`generate_cv.py`'s extraction/validation/matching logic after substantive adversarial reading. No Finding number consumed, nothing pushed to `main` directly.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
