@@ -226,6 +226,81 @@ def test_stamp_renders_a_smart_quote_en_dash_as_the_real_glyph_not_a_question_ma
     check("no '?' placeholder leaked into the stamp in place of the real punctuation", "?" not in text, repr(text))
 
 
+def test_verify_pack_catches_two_same_prefix_sections_with_swapped_page_ranges():
+    print("verify_pack(): two sections sharing the same first-3-words head (every key-person-slot row on a "
+          "combined/bundled tender: assemble_pack.py's own 'Forms B1-B2 - Position N (CODE)') must not let their "
+          "page ranges swap on the printed contents page undetected (QA pass, 2026-11-29, Finding 523)")
+    # Before this fix, verify_pack()'s own contents-page cross-check tested
+    # `head in flat` and `pages in flat` as two INDEPENDENT membership tests
+    # on the whole flattened contents-page text, never that `pages` sits
+    # near THIS row's own `head` - so when the SAME head is shared by every
+    # key-person-slot row (the real, common case on any combined/bundled
+    # SANRAL tender), a real printed-contents-page bug where two rows' own
+    # page ranges get swapped with each other went completely undetected:
+    # `head` is trivially present (shared by every sibling row) and `pages`
+    # is present too, just attached to a different row.
+    class FakePage:
+        def __init__(self, text=""):
+            self._text = text
+
+        def extract_text(self):
+            return self._text
+
+    class FakeOutlineItem:
+        def __init__(self, title):
+            self.title = title
+
+    class FakeReader:
+        def __init__(self, path, pages=None, outline=None):
+            self.pages = pages
+            self.outline = [FakeOutlineItem(t) for t in (outline or [])]
+
+    manifest = {
+        "page_count": 10,
+        "sections": [
+            {"title": "Contents", "start_page": 1, "end_page": 1},
+            {"title": "Forms B1-B2 - Position 1 (PL)", "start_page": 2, "end_page": 3},
+            {"title": "Forms B1-B2 - Position 2 (DS)", "start_page": 4, "end_page": 5},
+            {"title": "Forms B1-B2 - Position 3 (CE)", "start_page": 6, "end_page": 10},
+        ],
+        "omitted": [],
+        "checklist": [{"status": "included"}] * 3,
+    }
+    outline = ["Contents", "Forms B1-B2 - Position 1 (PL)", "Forms B1-B2 - Position 2 (DS)",
+              "Forms B1-B2 - Position 3 (CE)"]
+
+    def pages_for(contents_text):
+        return ([FakePage(contents_text)] + [FakePage(f"Page {i} of 10 - stamp") for i in range(2, 11)])
+
+    correct_text = ("Pack checklist: 3 documents included "
+                    "Forms B1-B2 - Position 1 (PL) 2-3 Included "
+                    "Forms B1-B2 - Position 2 (DS) 4-5 Included "
+                    "Forms B1-B2 - Position 3 (CE) 6-10 Included")
+    # Positions 2 and 3's own page ranges genuinely swapped on the printed
+    # contents page - the ACTUAL pack (manifest["sections"] above) still has
+    # the correct page assignment; only what the contents page itself PRINTS
+    # to the reader is wrong, exactly the shape this check exists to catch.
+    swapped_text = ("Pack checklist: 3 documents included "
+                    "Forms B1-B2 - Position 1 (PL) 2-3 Included "
+                    "Forms B1-B2 - Position 2 (DS) 6-10 Included "
+                    "Forms B1-B2 - Position 3 (CE) 4-5 Included")
+
+    real_reader = pdf_merge.PdfReader
+    try:
+        pdf_merge.PdfReader = lambda path, _p=pages_for(correct_text), _o=outline: FakeReader(path, _p, _o)
+        correct_problems = [p for p in pdf_merge.verify_pack("fake.pdf", manifest) if "contents entry" in p]
+        check("a correctly-paired contents page is not falsely flagged", correct_problems == [], correct_problems)
+
+        pdf_merge.PdfReader = lambda path, _p=pages_for(swapped_text), _o=outline: FakeReader(path, _p, _o)
+        swapped_problems = [p for p in pdf_merge.verify_pack("fake.pdf", manifest) if "contents entry" in p]
+        check("Position 2's own swapped page range is caught", any("Position 2" in p for p in swapped_problems),
+              swapped_problems)
+        check("Position 3's own swapped page range is caught", any("Position 3" in p for p in swapped_problems),
+              swapped_problems)
+    finally:
+        pdf_merge.PdfReader = real_reader
+
+
 def main():
     test_expiry_warning_catches_a_document_expired_real_yesterday()
     test_expiry_warning_does_not_false_flag_a_document_valid_today()
@@ -234,6 +309,7 @@ def main():
     test_write_guide_survives_a_control_character_in_tender_text()
     test_write_guide_survives_a_control_character_in_a_forms_label_or_by_hand_reason()
     test_stamp_renders_a_smart_quote_en_dash_as_the_real_glyph_not_a_question_mark()
+    test_verify_pack_catches_two_same_prefix_sections_with_swapped_page_ranges()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

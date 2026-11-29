@@ -392,15 +392,47 @@ def verify_pack(pdf_path, manifest):
         text = " ".join((reader.pages[p - 1].extract_text() or "")
                         for p in range(contents["start_page"], contents["end_page"] + 1))
         flat = " ".join(text.split())
-        for s in manifest["sections"]:
-            if s["start_page"] <= contents["end_page"]:
-                continue  # outer cover / the contents page itself aren't listed
+        # QA pass, 2026-11-29 (Finding 523): `head` is only the first THREE
+        # words of a section's title, to survive a long title wrapping
+        # inside the table cell - but several real section families share
+        # an identical first three words (assemble_pack.py's own
+        # "Forms B1-B2 - Position N (CODE)", one per key-person slot on a
+        # combined/bundled tender - every slot's own head is the literal
+        # "Forms B1-B2 -"). Checking `head in flat` and `pages in flat` as
+        # two INDEPENDENT membership tests (not that `pages` sits near THIS
+        # row's own `head`) meant a real printed-contents-page bug - two
+        # sections' own page ranges swapped with each other, confirmed
+        # reproducible directly - went completely undetected: `head` is
+        # trivially present (shared by every sibling row) and `pages` is
+        # present too, just attached to a DIFFERENT row. Fixed by scoping
+        # each row's own search window to [this row's own head occurrence,
+        # the NEXT row's own head occurrence) - found by searching forward
+        # from a cursor that only ever advances, since sections are iterated
+        # in the exact order they are printed, so each row claims the next
+        # occurrence of its own head after the previous row's. A fixed
+        # character count was tried first and rejected: it either misses a
+        # genuinely long, multi-line-wrapped title or (as confirmed directly)
+        # still overruns into the very next row when rows are short, which
+        # is exactly what let the swapped-pages case above slip through.
+        listed = [s for s in manifest["sections"] if s["start_page"] > contents["end_page"]]
+        heads = [" ".join(s["title"].split()[:3]) for s in listed]
+        cursor = 0
+        for i, s in enumerate(listed):
             pages = (f"{s['start_page']}" if s["start_page"] == s["end_page"]
                      else f"{s['start_page']}-{s['end_page']}")
-            # Long titles wrap inside the table cell; check the first words + the page range.
-            head = " ".join(s["title"].split()[:3])
-            if head not in flat or pages not in flat:
+            head = heads[i]
+            idx = flat.find(head, cursor)
+            if idx == -1:
                 problems.append(f"contents entry missing or wrong for '{s['title']}' (expected pages {pages})")
+                continue
+            row_end = len(flat)
+            if i + 1 < len(listed):
+                found_next = flat.find(heads[i + 1], idx + len(head))
+                if found_next != -1:
+                    row_end = found_next
+            if pages not in flat[idx:row_end]:
+                problems.append(f"contents entry missing or wrong for '{s['title']}' (expected pages {pages})")
+            cursor = idx + len(head)
         for o in manifest["omitted"]:
             if " ".join(o["title"].split()[:3]) not in flat:
                 problems.append(f"omitted item '{o['title']}' not listed on the contents page")
