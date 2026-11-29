@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-29, standing QA/robustness review): clean sweep - notify rotation, 15th lap, no new reachable bug found
+
+`git fetch origin main` - HEAD still `090b07e8`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live via `mcp__github__list_pull_requests`: every other area had already reached 15 laps this window; notify alone remained at 14 (#369) - picked notify for its 15th lap.
+
+Having already swept `record_heartbeat.py`, `workflowRegistry.ts`, `send_pack_ready_email.py`, `send_digest_emails.py` and most of `daily_digest.py`'s own signal/role-visibility functions on notify's 14th lap, this pass covered the remaining surface: `find_readiness_changes()` (read closely for the same "first-sighting suppression" shape other seen-store functions use - its own `prev_status is None and cur_status in ("confirmed", "computed")` skip is a deliberate, correct design choice, not a gap: a brand-new row that's already fine isn't worth a notification, but a brand-new row that's already `missing`/`assumed_default` correctly still is), `load_roster_live()`/`load_roster_local()` (both degrade cleanly on a missing name/email/role), `local_document_expiry()`/`local_person_credential_expiry()` (the local-mode, no-DB equivalents - both already carry prior passes' own null-vs-missing and malformed-date fixes inline), and `fetch_releases()` (its own `--no-fetch-documents` threading bug already fixed, 2026-10-19). Confirmed both `find_readiness_changes()` and the two local-mode functions are correctly wired into `main()` (lines 805-806, 825) - not a repeat of Finding 333's "built but never wired in" bug class.
+
+Ran all 5 real notify-area Python test suites (`test_send_digest_emails.py`, `test_send_pack_ready_email.py`, `test_record_heartbeat.py`, `test_digest_opt_in.py`, `test_digest_live.py`) - all green, zero regressions, no code changed.
+
+No new reachable bug found. No Finding number consumed. Only change is this "This pass" entry.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
