@@ -317,6 +317,19 @@ def test_validation(docx_path, tmp):
           "value outside SANRAL's dropdown list blanked, reviewer asked to choose")
     check(not prop["person"]["sacpcmp_number"]["verified"], "value quoted from text that isn't in the CV flagged")
 
+    # Finding 524 (QA pass, 2026-11-29): `bool` is a subclass of `int` in
+    # Python, so `isinstance(v, (int, float))` alone lets a malformed/
+    # hallucinated model answer of `"value_rm": true` straight through as
+    # the literal Python bool `True` - not a number, not None, exactly the
+    # "anything other than a real number" shape this check exists to reject
+    # (the same reasoning Finding 472 already hardened the one real write
+    # path, applyCvExtraction(), against for a negative number).
+    bool_value = json.loads(json.dumps(GOOD_ANSWER))
+    bool_value["projects"][0]["value_rm"] = True
+    prop, _ = x.validate_proposal(bool_value, text, ids)
+    check(prop["projects"][0]["value_rm"] is None,
+          f"a boolean value_rm from the model is blanked, not stored as the literal bool (got {prop['projects'][0]['value_rm']!r})")
+
     not_cv = dict(GOOD_ANSWER, document_kind="not_a_cv", document_kind_reason="It is a tender's returnable schedule.")
     expect_fail(lambda: x.validate_proposal(not_cv, text, []), "doesn't look like one person's cv", "model says not a CV")
     empty = dict(GOOD_ANSWER, person={k: {"value": None, "evidence": None} for k in GOOD_ANSWER["person"]}, projects=[])
