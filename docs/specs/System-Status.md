@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-29, standing QA/robustness review): clean sweep - worker/job-queue rotation, 15th lap, no new reachable bug found
+
+`git fetch origin main` - HEAD still `090b07e8`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live via `mcp__github__list_pull_requests`: compliance/reminders had just taken the lead at 15 laps (this cycle's own prior pass, PR #370); the other six areas were tied at 14 (discovery merged via Finding 521; SANRAL pack #366, non-SANRAL pack #367, worker/job-queue #364, CV/intake #368, notify #369). Among that tied cohort, worker/job-queue's own 14th-lap pass (PR #364, created 2026-11-28T06:51:32Z) was the oldest by `created_at` - picked worker/job-queue for its 15th lap.
+
+Read `engine/worker/poll_loop.py`, `run_bridges.py` and `fake_supabase.py` in full, adversarially. Three leads looked real at first and were each traced to ground rather than written up, since all three turned out to already be covered: (1) `poll_forever()`'s `max_cycles`/`max_runtime` stop-condition checks still run AFTER the first real poll on `main`'s current code - confirmed via `git merge-base --is-ancestor` that this is exactly Findings 507 and 512, both already fixed on their own unmerged PRs (#329, #350), not a fresh gap. (2) `run_bridges.py`'s `--timeout` CLI flag has no `<=0` validation (unlike `--interval`, which does) - tested directly against real `subprocess.communicate()`: a non-positive timeout raises `TimeoutExpired` immediately and cleanly, already caught by the existing handler: a confusing log line for a nonsensical input, not a crash or silent misbehaviour, so not written up. (3) `fake_supabase.py`'s own `_parse_order()` only parses the first comma-separated segment of a compound `order=col.asc,id.asc` string (the shape Findings 511/513/514/515/516/517 all add) - traced whether this is actually reachable: `test_poll_loop.py` runs the REAL `process_cv_jobs.py` against this fake, but confirmed (per the fake's own docstring, and by reading every test) that no existing test ever constructs a tied-`requested_at` scenario through this path, and `process_cv_jobs.py`'s own compound-order fix (Finding 516) lives on a still-unmerged PR besides - a latent, already-disclosed test-double limitation, not a reachable production bug today.
+
+Ran the full `engine/worker/test_poll_loop.py` suite (every scenario: `poll_forever` unit test, `max_runtime`'s injectable-clock test, atomic claim, `fake_supabase` order honouring, `process_cv_jobs.py --loop` end to end, `run_bridges.py`'s missing-bridge/non-zero-exit/timeout/Popen-failure/invalid-UTF-8 isolation tests) - all green, zero regressions, no code changed.
+
+No new reachable bug found. No Finding number consumed. Only change is this "This pass" entry.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
