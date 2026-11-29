@@ -734,7 +734,22 @@ def validate_proposal(data, text, local_ids):
             v = p.get(f)
             row[f] = v.strip() if isinstance(v, str) and v.strip() else None
         v = p.get("value_rm")
-        row["value_rm"] = v if isinstance(v, (int, float)) and v >= 0 else None
+        # QA pass, 2026-11-29 (Finding 524): `bool` is a subclass of `int` in
+        # Python, so a model answer of `"value_rm": true/false` (a malformed
+        # or hallucinated LLM response - this codebase already treats "the
+        # model ignored its own schema" as real elsewhere, e.g. the enum/
+        # not_a_cv checks above) passed this check unchanged - confirmed
+        # directly: `isinstance(True, (int, float))` and `True >= 0` are both
+        # True, so `row["value_rm"]` ended up the literal Python bool `True`,
+        # not a number and not None. The one real write path this proposal
+        # feeds, applyCvExtraction() (app/app/people/actions.ts), reads the
+        # review page's own form field as a string and already guards against
+        # NaN/negative (Finding 472) - but that is a downstream accident of
+        # how a number-type <input> happens to render a boolean, not a real
+        # guard against this shape, and a future caller of this proposal that
+        # skips the browser entirely (an API path, a different review UI)
+        # would see this exact bug with nothing to catch it.
+        row["value_rm"] = v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
         for f in ("start_date", "end_date"):
             iso, precision, w = normalise_date(p.get(f))
             row[f] = iso
