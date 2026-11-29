@@ -197,6 +197,20 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-29, standing QA/robustness review): clean sweep - non-SANRAL pack rotation, 15th lap, no new reachable bug found
+
+`git fetch origin main` - HEAD still `090b07e8`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live via `mcp__github__list_pull_requests`: SANRAL pack/discovery/worker-job-queue/compliance-reminders had all reached 15 laps already (this window's own PRs #373/#372/#371/#370); among the remaining three areas tied at 14, non-SANRAL pack's own 14th-lap pass (PR #367, created 2026-11-28T18:50:03Z) was the oldest by `created_at` - picked non-SANRAL pack for its 15th lap.
+
+Read `engine/general/submission_plan.py` (261 lines) in full - a pure, DB-free CLI that compiles an "assessment engine" plan from a tender's manifest, confirmed NOT actually wired into the live app at all (its real production equivalent is `app/app/tenders/[id]/submission-plan-logic.ts`, an explicitly-documented TS port covering only the categories with no existing classifier to reuse - forms/buyer_forms/CIDB grading/briefing/gaps). Read that TS file in full too, line by line against its Python reference, looking for a fresh drift of the kind this track has found before (locality.ts/score_outlook.py, Finding 2026-10-31's own CIDB-ambiguous-flag drop). Every piece checked out: the CIDB-grading-ambiguous-flag drift already found and fixed (2026-10-31, in-code comment confirms); the gap-filtering prefix logic (`unrepresentedGaps()`) is a faithful, explicitly-labelled port of `_form_gap_prefixes`; the Verify/Provide/Fix status mapping differences are each explained by their own comment as deliberate UX decisions the Python reference has no equivalent model to agree with, not an accidental drift.
+
+Read `engine/general/general_harness.py` (248 lines) end to end - the hand-verified regression harness for the general engine (9 real buyer document sets x every test company, manifest extraction checked against ground truth, full pack build + read-back, baseline-diffed). Checked its own signature/baseline-comparison logic for a false-negative risk (a `(tuple)` vs `[list]` JSON-equality mismatch that would make every run show as "changed" even with zero real change) - confirmed already handled correctly via a `json.loads(json.dumps(...))` round-trip before comparing. Ran it live (`python3 general_harness.py --no-pack`, fast manifest-only mode, real execution not a dry read): **91 clean, 0 flagged, 0 failed** across all 13 real buyer document sets and 7 test companies - every hand-verified expectation (`EXPECTED` dict, form suite/auto/overlay/by-hand/returnables/roles/mandatory-local-office/buyer-forms) still holds.
+
+Re-ran `engine/general/test_submission_plan.py` (all green) alongside the harness run above.
+
+No new reachable bug found. No Finding number consumed. Only change is this "This pass" entry.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
