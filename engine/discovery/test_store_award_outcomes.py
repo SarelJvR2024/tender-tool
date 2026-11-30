@@ -411,6 +411,46 @@ def test_bbbee_level_present_on_bidders_from_a_real_shaped_sanral_register():
           by_name["Winner Co"]["bbbee"] == "Level 2")
 
 
+def test_portal_records_missing_ocid_never_collide_on_the_shared_source_url():
+    print("two UNRELATED portal awards whose own `ocid` came back missing (a malformed/incomplete "
+          "live row - normalize_portal_award() only builds ocid from the row's own \"id\") must not "
+          "collapse into one stored row just because every portal record shares the SAME constant "
+          "source_url landing page (Finding 525)")
+    shared_portal_url = "https://www.etenders.gov.za/Home/opportunities?id=2"
+    furniture = _part("ABC Furniture (Pty) Ltd", amount=500000, bidders=[])
+    furniture.update(source_url=shared_portal_url, ocid=None, reference=None,
+                      title="Supply of office furniture", buyer="Department of Agriculture",
+                      closing_date="2026-01-01")
+    signage = _part("XYZ Signage CC", amount=900000, bidders=[])
+    signage.update(source_url=shared_portal_url, ocid=None, reference=None,
+                    title="Supply of road signage", buyer="Department of Transport",
+                    closing_date="2026-03-01")
+    check("the two unrelated tenders do NOT get the identical outcome_key",
+          sao.outcome_key(furniture) != sao.outcome_key(signage),
+          (sao.outcome_key(furniture), sao.outcome_key(signage)))
+    rows = sao.build_rows([furniture, signage])
+    check("both tenders are stored as their own separate row, neither silently discarded",
+          len(rows) == 2, [r["title"] for r in rows])
+    titles = {r["title"] for r in rows}
+    check("the furniture tender survived", "Supply of office furniture" in titles, titles)
+    check("the signage tender survived", "Supply of road signage" in titles, titles)
+
+
+def test_sanral_source_url_fallback_is_unchanged():
+    print("SANRAL's own per-record source_url fallback (a genuine unique detail page) must still work "
+          "exactly as before - this fix is scoped to non-SANRAL parts only")
+    a = _part("Winner A", bidders=[])
+    a.update(source="sanral_closed", buyer="SANRAL", source_url="https://sanral.gov.za/tenders/1",
+             ocid=None, reference="not a parseable contract number", title="A SANRAL tender", closing_date=None)
+    b = _part("Winner B", bidders=[])
+    b.update(source="sanral_closed", buyer="SANRAL", source_url="https://sanral.gov.za/tenders/2",
+             ocid=None, reference="not a parseable contract number either", title="A SANRAL tender",
+             closing_date=None)
+    check("two different SANRAL detail pages still get different keys",
+          sao.outcome_key(a) != sao.outcome_key(b), (sao.outcome_key(a), sao.outcome_key(b)))
+    check("the key is still the source_url-based one for SANRAL", sao.outcome_key(a).startswith("url:"))
+
+
 def main():
     test_unrelated_company_sharing_a_first_word_is_not_assumed_the_winner()
     test_exact_name_match_still_sets_the_winner()
@@ -432,6 +472,8 @@ def main():
     test_price_rank_assigned_per_bidder_and_matches_winner_rank()
     test_price_rank_excludes_nominal_and_outlier_bidders()
     test_bbbee_level_present_on_bidders_from_a_real_shaped_sanral_register()
+    test_portal_records_missing_ocid_never_collide_on_the_shared_source_url()
+    test_sanral_source_url_fallback_is_unchanged()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

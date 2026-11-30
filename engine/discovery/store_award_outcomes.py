@@ -272,6 +272,31 @@ def outcome_key(part):
         return f"sanral:{keys[0]}"
     if part.get("ocid"):
         return f"ocid:{part['ocid']}"
+    # QA pass, 2026-11-30 (Finding 525): `source_url` is a genuine per-record
+    # identifier for a SANRAL detail page (part_from_sanral()'s own
+    # rec["source_url"], a unique URL per tender) but NOT for a portal
+    # record - award_outcomes.normalize_portal_award() sets every single
+    # portal award's source_url to the SAME constant landing page
+    # (PORTAL_AWARDED_PAGE); the portal has no per-tender permalink at all.
+    # Falling straight through to the `source_url` branch below for a
+    # portal part whose own `ocid` came back missing (normalize_portal_award()
+    # only builds one from the row's own "id" field, which is None for an
+    # incomplete/malformed row - the live eTenders API is exactly the kind
+    # of messy government data source this whole file already assumes can
+    # happen) used to give two completely UNRELATED tenders the identical
+    # outcome_key, silently merging them into one public_tender_outcomes row
+    # with one tender's data permanently discarded (build_rows()'s grouping
+    # is last-write-wins on a dict key collision). Confirmed live: two
+    # distinct portal parts (different buyer, title, winner, amount), both
+    # missing ocid, produced the identical key and merged into a single
+    # stored row. Buyer+title+closing_date is a safe, genuinely per-tender
+    # fallback a shared static URL never was. Scoped to non-SANRAL
+    # (is_sanral_buyer()) so SANRAL's own already-correct, already-tested
+    # source_url fallback is completely untouched - zero behaviour change
+    # for that path.
+    if not is_sanral_buyer(part.get("buyer")) and part.get("buyer") and part.get("title") and part.get("closing_date"):
+        title_key = re.sub(r"\s+", " ", part["title"]).strip().upper()
+        return f"buyer_title:{buyer_key(part['buyer'])}|{title_key}|{part['closing_date']}"
     if part.get("source_url"):
         return f"url:{part['source_url']}"
     return None
