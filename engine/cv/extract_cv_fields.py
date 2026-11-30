@@ -682,6 +682,27 @@ def validate_proposal(data, text, local_ids):
         verified = evidence_in_text(evidence, norm_text)
         if not verified:
             warnings.append("The quote this was read from couldn't be found in the CV text - check it against the CV.")
+        if not isinstance(value, str):
+            # QA pass, 2026-11-30 (Finding 526): every LLM_PERSON_FIELDS field
+            # is text/date/enum, and every one of the field-specific checks
+            # just below assumes a string - normalise_date()'s own raw.strip()
+            # (PERSON_DATE_FIELDS), _digits()'s re.sub() (ecsa_number/
+            # sacpcmp_number/phone) and value.lower() (email) all crash
+            # outright on a non-string. A model answer that ignores its own
+            # requested schema and returns a bare number/boolean for one of
+            # these fields - the exact risk this function already treats as
+            # real for PERSON_ENUM_FIELDS (the 'not one of SANRAL's options'
+            # check two blocks down) and for projects.value_rm (Finding 524,
+            # same file) - used to take down THIS WHOLE PERSON'S extraction
+            # (every other correctly-read field with it), caught only by
+            # extract_from_file()'s own generic exception handler several
+            # calls up, rather than just this one bad field being rejected
+            # the way an off-list enum string already is. Confirmed live:
+            # value=True for "email" raised AttributeError ('bool' object has
+            # no attribute 'lower') straight out of this function.
+            warnings.append(f"The AI returned {value!r} for this field, which isn't text - not used; enter it by hand.")
+            person[f] = {"value": None, "evidence": evidence, "verified": False, "warnings": warnings}
+            continue
         if f in PERSON_DATE_FIELDS:
             iso, precision, w = normalise_date(value)
             if w:

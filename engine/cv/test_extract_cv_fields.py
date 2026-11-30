@@ -317,6 +317,26 @@ def test_validation(docx_path, tmp):
           "value outside SANRAL's dropdown list blanked, reviewer asked to choose")
     check(not prop["person"]["sacpcmp_number"]["verified"], "value quoted from text that isn't in the CV flagged")
 
+    # Finding 526: a non-string model answer for a person field (every one of
+    # which is text/date/enum) used to crash validate_proposal() outright
+    # inside the field-specific checks (normalise_date()'s raw.strip(),
+    # _digits()'s re.sub(), email's value.lower()) - taking down this whole
+    # person's extraction over one bad field, rather than rejecting just that
+    # field the way an off-list enum value already is.
+    bool_fields = json.loads(json.dumps(GOOD_ANSWER))
+    bool_fields["person"]["email"] = {"value": True, "evidence": "naledi.test@example.test"}
+    bool_fields["person"]["phone"] = {"value": False, "evidence": "+27 82 555 0101"}
+    bool_fields["person"]["ecsa_date"] = {"value": 20160614, "evidence": "registered 14 June 2016"}
+    prop, _ = x.validate_proposal(bool_fields, text, ids)
+    check(prop["person"]["email"]["value"] is None and not prop["person"]["email"]["verified"]
+          and "isn't text" in prop["person"]["email"]["warnings"][0],
+          f"a boolean True model answer for 'email' is blanked with a warning, not a crash (got {prop['person']['email']!r})")
+    check(prop["person"]["phone"]["value"] is None and not prop["person"]["phone"]["verified"],
+          f"a boolean False model answer for 'phone' is blanked too (got {prop['person']['phone']!r})")
+    check(prop["person"]["ecsa_date"]["value"] is None and not prop["person"]["ecsa_date"]["verified"],
+          f"a bare number for a DATE field is blanked, never reaching normalise_date()'s raw.strip() (got {prop['person']['ecsa_date']!r})")
+    check(prop["person"]["ecsa_number"]["verified"], "an unrelated, genuinely valid field on the same answer is unaffected")
+
     not_cv = dict(GOOD_ANSWER, document_kind="not_a_cv", document_kind_reason="It is a tender's returnable schedule.")
     expect_fail(lambda: x.validate_proposal(not_cv, text, []), "doesn't look like one person's cv", "model says not a CV")
     empty = dict(GOOD_ANSWER, person={k: {"value": None, "evidence": None} for k in GOOD_ANSWER["person"]}, projects=[])
