@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-30, standing QA/robustness review): compliance/reminders rotation, 17th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: all seven rotation areas had reached 16 laps (PRs #377 through #383) - compliance/reminders' own PR #377 (created 2026-11-30T00:50:49Z) was the oldest by `created_at` of that fully-tied cohort - picked compliance/reminders for its 17th lap.
+
+Took a genuinely different angle from the 16th lap's own Python-engine sweep: cross-checked the PROACTIVE Python reminder side (`registration_reminders.py`) against the REACTIVE TypeScript side (`app/lib/tenderCompliance.ts`) for the shared registrations catalog (migration 0050), the exact "two independent implementations, one checked, one not" bug class this codebase has repeatedly found. Confirmed `app/lib/properties.ts`'s own `PROPERTY_DOCUMENT_TYPES` (`maxAgeMonths`) still matches `registration_reminders.PROPERTY_DOCUMENT_MAX_AGE_MONTHS` exactly (both list only `pest_control_certificate`/`sapoa_grading`, both 12 months) - no drift since the two were last compared. Traced `tenderCompliance.ts`'s `checkRegistration()` for the five catalog bodies (`sacqsp`/`sacap`/`sacplan`/`sacpvp`/`psira`): each already routes its held registration's own `expiry_date` through `registrationValidity()` -> `validityAtClosing()`, the SAME "expires before this tender's own closing date" check every other registration type (ECSA/SACPCMP/SACNASP/SAGC) already gets - confirming the module's own earlier docstring claim ("stays on this module's own reactive coverage... only") that a person/principal-held catalog registration's "lapses before closing" gap is already compensated reactively (the moment someone opens the compliance report) even though the Python proactive digest deliberately doesn't cover it (an already-documented, deliberate scope decision, not re-logged). Also checked the multi-registration tie-break (`held[0]` after sorting by `expiry_date` descending, undated last) - correct and consistent with its own comment ("the one valid longest counts").
+
+Re-ran `test_watch_deadlines_urgency.py` and `test_principals_registrations.py` live - 0 failures, real exit codes (no TS test runner exercised this pass, since no code on either side changed; the read above was a direct code cross-check, not a live-execution claim).
+
+**Conclusive clean sweep for this pass.** No new reachable bug found after cross-checking the proactive/reactive split for the registrations catalog - the one known scope gap (person/principal-held "lapses before closing") is already correctly compensated on the reactive side, confirmed by reading the real code rather than assuming the docstring's own claim. No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
