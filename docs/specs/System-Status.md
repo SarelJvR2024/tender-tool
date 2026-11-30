@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-11-30, standing QA/robustness review): notify rotation, 16th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: notify was the only area still at 15 laps - every other area had already reached 16 (this session's own prior six cycles, PRs #379/#377/#378/#380/#381/#382) - picked notify for its 16th lap by elimination, no tie-break needed.
+
+Read `engine/notify/send_pack_ready_email.py` and `engine/notify/send_digest_emails.py` end to end, adversarially, plus `engine/notify/record_heartbeat.py` and its own live wiring into all 10 notification-sending GitHub Actions workflows - areas this rotation's recent laps hadn't specifically re-swept. Both email-senders are already unusually heavily hardened (multiple real, previously-found-and-fixed bugs documented inline: claim-before-confirmed-send timing, per-recipient audit-write isolation, the Resend WAF User-Agent block, the `mark_delivered_items()` confirmed-sent gating). Checked `send_digest_emails.py`'s `mark_delivered_items()` call site directly against its own documented contract ("never a digest that was skipped, failed, or merely built") - confirmed `main()`'s own `sent_digests` list is appended to ONLY on `status == "sent"`, and the whole call is skipped under `--dry-run` - matches the contract exactly, no drift. Re-verified `record_heartbeat.py`'s own in-code claim ("wired as the FIRST and LAST steps of each of the 10 notification-sending workflows") is still numerically correct today (`grep -rl "record_heartbeat.py start" .github/workflows/*.yml` → exactly 10 files) and that every one of those 10 workflows correctly wires BOTH the `--status success` finish step (no `if:`, so GitHub Actions' own default skip-on-earlier-failure applies) and the `--status failed --error ...` finish step (`if: failure() || cancelled()`) - no workflow found with a start-but-never-finish gap.
+
+Ran `test_record_heartbeat.py`, `test_send_pack_ready_email.py`, `test_send_digest_emails.py` and `test_digest_opt_in.py` live - 0 failures across all four, real exit codes.
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in the two email-sending modules or the heartbeat instrumentation after real, adversarial reading, a direct re-check of two self-referential claims (the `mark_delivered_items()` gating contract, the "10 workflows" count) against the current code rather than trusting them, and live execution of every real test suite in the area. No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
