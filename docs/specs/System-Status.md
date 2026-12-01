@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-12-01, standing QA/robustness review): worker/job-queue rotation, 17th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders had just reached 17 laps (this session's own prior cycle, PR #384); the other six areas were tied at 16 - worker/job-queue's own PR #378 (created 2026-11-30T03:48:12Z) was the oldest by `created_at` of that tied cohort - picked worker/job-queue for its 17th lap.
+
+Re-read `run_bridges.py`'s `resolve_bridge_names()`/`resolve_scripts()` for a fresh adversarial case not yet tried: an operator passing BOTH `--bridge cv` and `--script engine/cv/process_cv_jobs.py` on the same invocation. Confirmed live: `resolve_scripts()` returns the identical script path twice, under two different labels (`"cv"` and `"process_cv_jobs.py"`) - `BridgeRunner.run_once()` would run that exact bridge script twice in the same cycle. Checked the real consequence rather than assuming severity: each bridge script claims its own queue rows atomically, so the SECOND invocation in the same cycle finds nothing left to do and prints a quiet "No pending ... jobs" line (filtered by `QUIET_PREFIXES`) - wasted wall-clock for that one bridge this cycle, not data corruption or a crash. Not written up as a Finding: `--script` is documented as purely additive ("any other one can be added"), and reaching this needs an operator to deliberately duplicate an already-registered bridge's own path on the command line - the container's own real entrypoint (`--loop` with no `--bridge`/`--script` args at all) never does this. Same caliber of ruled-out lead as the `--timeout` validation gap a recent lap in this same area already investigated and declined to log.
+
+Ran `test_poll_loop.py` live - 0 failures, real exit code.
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in `run_bridges.py`/`poll_loop.py`/`fake_supabase.py` after real, adversarial reading and live execution; the one promising `--bridge`/`--script` duplication lead was investigated and judged too weak (requires deliberate operator misconfiguration, and degrades to wasted time, not corruption). No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
