@@ -23,6 +23,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "intake"))
 import suggest_pack as sp  # noqa: E402
 
 FAILS = []
@@ -190,6 +191,73 @@ def test_excel_date_parses_a_text_typed_date_too_not_only_a_numeric_serial():
         sp.Workbook = real_workbook
 
 
+def test_excel_date_refuses_clearly_on_an_out_of_range_numeric_serial():
+    """QA Finding 527 (2026-12-01): _excel_date() only ever guarded the
+    text-typed branch's own genuinely-unreadable case; a numeric SETUP!C3
+    cell holding an out-of-range value (a fat-fingered extra digit, a
+    barcode/ID pasted into the wrong cell, a literal inf) raised a bare
+    OverflowError instead - confirmed live against the real fixture
+    workbook (SETUP!C3 edited to 1e20). Neither of this function's own two
+    real callers (classify_tender.read_setup()'s `except (TypeError,
+    ValueError)`, this file's own suggest() identical guard) was ever
+    scoped to catch OverflowError, and read_setup()'s own real caller
+    (process_general_jobs.register_sanral_tender()) has no wrapper at all
+    around its own call site - this crashed the entire intake job
+    generically instead of refusing with a clear, named message."""
+    print("_excel_date(): an out-of-range numeric serial (overflow) raises ValueError, not a bare OverflowError")
+    for bad in (1e20, -1e20, float("inf")):
+        try:
+            sp._excel_date(bad)
+            check(f"an out-of-range serial ({bad!r}) should have raised", False)
+        except ValueError:
+            check(f"an out-of-range serial ({bad!r}) raises ValueError, not OverflowError", True)
+        except OverflowError:
+            check(f"an out-of-range serial ({bad!r}) raises ValueError, not OverflowError", False)
+    check("an ordinary numeric serial is completely unaffected",
+          sp._excel_date(46356) == datetime.date(2026, 11, 30))
+
+    print("read_setup()/suggest(): an out-of-range SETUP!C3 cell is refused cleanly, not a bare OverflowError crash")
+    import classify_tender as ct
+    real_workbook = ct.Workbook
+
+    class FakeWB:
+        def __init__(self, path):
+            pass
+
+        def cached(self, sheet, ref):
+            if ref == "C2":
+                return "R.396-010-2025/1F"
+            if ref == "C3":
+                return 1e20
+            return None
+
+    ct.Workbook = FakeWB
+    try:
+        setup = ct.read_setup("fake_template.xlsm")
+        check("read_setup() treats an out-of-range closing-date cell as unreadable (None), not a raw crash",
+              setup["closing_date"] is None, setup)
+    except OverflowError as e:
+        check("read_setup() treats an out-of-range closing-date cell as unreadable (None), not a raw crash",
+              False, str(e))
+    finally:
+        ct.Workbook = real_workbook
+
+    sp.Workbook = FakeWB
+    d = tempfile.mkdtemp()
+    profile_path = os.path.join(d, "profile.json")
+    json.dump({"key_people": []}, open(profile_path, "w"))
+    try:
+        sp.suggest("fake_template.xlsm", profile_path, d)
+        check("suggest() should have refused an out-of-range closing-date cell", False)
+    except ValueError as e:
+        check("suggest() raises ValueError naming the template, not a bare OverflowError",
+              "SETUP!C3" in str(e) and "fake_template.xlsm" in str(e), str(e))
+    except OverflowError as e:
+        check("suggest() raises ValueError naming the template, not a bare OverflowError", False, str(e))
+    finally:
+        sp.Workbook = real_workbook
+
+
 def test_years_experience_at_survives_a_malformed_non_string_initial_graduated():
     print("years_experience_at(): a non-string initial_graduated (number/bool/list/dict) is treated as "
           "unknown, not crashed on")
@@ -228,6 +296,7 @@ def main():
     test_a_person_with_projects_explicitly_null_does_not_crash_scoring_for_everyone_else()
     test_suggest_refuses_clearly_on_a_blank_or_unreadable_closing_date_cell()
     test_excel_date_parses_a_text_typed_date_too_not_only_a_numeric_serial()
+    test_excel_date_refuses_clearly_on_an_out_of_range_numeric_serial()
     test_years_experience_at_survives_a_malformed_non_string_initial_graduated()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)

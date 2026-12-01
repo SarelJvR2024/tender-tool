@@ -150,8 +150,20 @@ def _excel_date(v):
     # date 1899-12-31 instead of being rejected as the clearly-wrong type
     # it is - same guard added to suggest_pack.py's own, independently
     # written sibling of this function, QA pass 2026-10-30 (Finding 103).
+    # QA pass, 2026-12-01 (Finding 527): an out-of-range numeric value (a
+    # fat-fingered extra digit, a barcode/ID pasted into the wrong cell)
+    # raised a bare, uncaught OverflowError here instead of this
+    # function's own "unreadable -> None" fallback the string branch
+    # already has below - confirmed live, and reachable here in the real
+    # pack build (build_submission_pack(), unguarded call site) whenever
+    # the tender's own DB closing_date is empty and this SETUP!C3 fallback
+    # is actually used. suggest_pack.py's independently-written sibling of
+    # this same function had the identical gap, fixed the same pass.
     if isinstance(v, (int, float)) and not isinstance(v, bool):
-        return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(v))
+        try:
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(v))
+        except OverflowError:
+            return None
     try:
         return datetime.date.fromisoformat(str(v)[:10])
     except Exception:

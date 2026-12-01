@@ -57,9 +57,28 @@ def _excel_date(serial):
     `not isinstance(serial, bool)` matters: bool is a subclass of int in
     Python, so a stray True/False value (a checkbox mistakenly placed in
     this cell) would otherwise silently become the bogus date 1899-12-31
-    rather than being rejected as the clearly-wrong type it is."""
+    rather than being rejected as the clearly-wrong type it is.
+    QA pass, 2026-12-01 (Finding 527): a SETUP!C3 cell holding an out-of-
+    range numeric value (a fat-fingered extra digit, a barcode/ID pasted
+    into the wrong cell, or a literal inf) raised a bare OverflowError
+    instead - confirmed live with a real fixture workbook edited to carry
+    1e20 in this cell: `int(1e20)` succeeds (Python ints are arbitrary
+    precision), but `datetime.timedelta(days=...)` on the result, or
+    `int()` on a literal inf, both raise OverflowError, which neither of
+    this function's own two real callers (classify_tender.read_setup()'s
+    `except (TypeError, ValueError)`, this file's own suggest()'s
+    identical guard) was ever scoped to catch - read_setup() has no
+    wrapper at all around its own call site in
+    process_general_jobs.register_sanral_tender(), so this crashed the
+    entire intake job generically instead of this function's own existing
+    "refuse loudly, name the cell" message. Converting it to a ValueError
+    here, once, fixes both real callers for free without duplicating the
+    guard in each."""
     if isinstance(serial, (int, float)) and not isinstance(serial, bool):
-        return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(serial))
+        try:
+            return datetime.date(1899, 12, 30) + datetime.timedelta(days=int(serial))
+        except OverflowError:
+            raise ValueError(f"Excel serial date {serial!r} is out of range") from None
     return datetime.date.fromisoformat(str(serial).strip()[:10])
 
 
