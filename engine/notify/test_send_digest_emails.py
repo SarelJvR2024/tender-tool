@@ -560,6 +560,113 @@ def test_main_only_marks_the_digest_that_actually_sent_not_a_skipped_one():
             sde.discovery_downgrades.mark_digested = real_dd_mark
 
 
+# --- mark_seen_rows_delivered(): Finding 528 (2026-12-01, notify rotation) -
+# the deadline-reminder/readiness-change seen-store rows daily_digest.py
+# computes but deliberately does NOT write (the identical "claim before the
+# send was confirmed" gap mark_delivered_items() above was fixed for, just
+# never audited for these two) are only ever written here, once THIS run
+# confirms a digest actually reached the row's own company. ---
+
+class _RecordingRestClient:
+    def __init__(self):
+        self.upserts = []
+
+    def upsert(self, table, rows, on_conflict):
+        self.upserts.append((table, [dict(r) for r in rows], on_conflict))
+        return rows
+
+
+def test_mark_seen_rows_delivered_does_nothing_without_a_path_or_sent_digests():
+    print("mark_seen_rows_delivered(): no --seen-pending path, or no sent digests -> no Supabase call, no crash")
+    real_from_env = sde.company_profiles.RestClient.from_env
+    calls = []
+    sde.company_profiles.RestClient.from_env = staticmethod(lambda: calls.append(1) or _RecordingRestClient())
+    try:
+        sde.mark_seen_rows_delivered(None, [_digest(_company_id="co-x")])
+        check("no path given -> from_env() never even called", calls == [], calls)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pending.json")
+            json.dump({"seen_rows": [{"company_id": "co-x", "consumer": "daily_digest", "seen_key": "k",
+                                      "kind": "document", "first_seen": "2026-12-01"}], "readiness_rows": []},
+                      open(path, "w"))
+            sde.mark_seen_rows_delivered(path, [])
+            check("a real path but no sent digests -> from_env() still never called", calls == [], calls)
+    finally:
+        sde.company_profiles.RestClient.from_env = real_from_env
+
+
+def test_mark_seen_rows_delivered_writes_only_rows_for_confirmed_companies():
+    print("mark_seen_rows_delivered(): writes exactly the rows whose own company_id had a digest THIS run "
+          "confirmed sent - a pending row for a company with no confirmed send is held back, not written")
+    seen_rows = [{"company_id": "co-sent", "consumer": "daily_digest", "seen_key": "doc::co-sent::x",
+                 "kind": "document", "first_seen": "2026-12-01"},
+                 {"company_id": "co-not-sent", "consumer": "daily_digest", "seen_key": "doc::co-not-sent::x",
+                 "kind": "document", "first_seen": "2026-12-01"}]
+    readiness_rows = [{"company_id": "co-sent", "field_provenance_id": "fp1", "status": "confirmed",
+                       "updated_at": "2026-12-01T00:00:00Z"},
+                       {"company_id": "co-not-sent", "field_provenance_id": "fp2", "status": "confirmed",
+                       "updated_at": "2026-12-01T00:00:00Z"}]
+    sent_only = [_digest(_company_id="co-sent")]
+
+    real_from_env = sde.company_profiles.RestClient.from_env
+    client = _RecordingRestClient()
+    sde.company_profiles.RestClient.from_env = staticmethod(lambda: client)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pending.json")
+            json.dump({"seen_rows": seen_rows, "readiness_rows": readiness_rows}, open(path, "w"))
+            sde.mark_seen_rows_delivered(path, sent_only)
+        deadline_calls = [c for c in client.upserts if c[0] == sde.watch_deadlines.SEEN_TABLE]
+        readiness_calls = [c for c in client.upserts if c[0] == sde.READINESS_SEEN_TABLE]
+        check("exactly 1 write to deadline_reminders_seen", len(deadline_calls) == 1, deadline_calls)
+        check("only the confirmed-sent company's row is in it, the other company's is held back",
+              [r["company_id"] for r in deadline_calls[0][1]] == ["co-sent"], deadline_calls)
+        check("exactly 1 write to digest_readiness_seen", len(readiness_calls) == 1, readiness_calls)
+        check("same scoping for the readiness row",
+              [r["company_id"] for r in readiness_calls[0][1]] == ["co-sent"], readiness_calls)
+    finally:
+        sde.company_profiles.RestClient.from_env = real_from_env
+
+
+def test_mark_seen_rows_delivered_degrades_safely_with_no_supabase_credentials():
+    print("mark_seen_rows_delivered(): no credentials this step -> never crashes, never writes, warns once "
+          "(safe direction: found due again tomorrow, not silently lost)")
+    real_from_env = sde.company_profiles.RestClient.from_env
+    sde.company_profiles.RestClient.from_env = staticmethod(lambda: None)
+    alerts = []
+    system_alerts.set_sink(alerts.append)
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "pending.json")
+            json.dump({"seen_rows": [{"company_id": "co-x", "consumer": "daily_digest", "seen_key": "k",
+                                      "kind": "document", "first_seen": "2026-12-01"}], "readiness_rows": []},
+                      open(path, "w"))
+            sde.mark_seen_rows_delivered(path, [_digest(_company_id="co-x")])
+        check("a warning alert explains why, for a human to act on", any(
+            a.get("p_severity") == "warning" and "credentials" in a.get("p_message", "") for a in alerts), alerts)
+    finally:
+        sde.company_profiles.RestClient.from_env = real_from_env
+        system_alerts.set_sink(None)
+
+
+def test_mark_seen_rows_delivered_handles_a_missing_or_corrupt_pending_file():
+    print("mark_seen_rows_delivered(): a missing/corrupt --seen-pending file -> never crashes, warns once, "
+          "the rows it would have held are simply found due again next run")
+    real_from_env = sde.company_profiles.RestClient.from_env
+    calls = []
+    sde.company_profiles.RestClient.from_env = staticmethod(lambda: calls.append(1) or _RecordingRestClient())
+    alerts = []
+    system_alerts.set_sink(alerts.append)
+    try:
+        sde.mark_seen_rows_delivered("/no/such/file.json", [_digest(_company_id="co-x")])
+        check("a missing file never crashes and never reaches Supabase", calls == [], calls)
+        check("a warning alert explains why", any(
+            a.get("p_severity") == "warning" for a in alerts), alerts)
+    finally:
+        sde.company_profiles.RestClient.from_env = real_from_env
+        system_alerts.set_sink(None)
+
+
 def main():
     test_section_count_and_has_content()
     test_item_date_picks_first_present_key()
@@ -582,6 +689,10 @@ def main():
     test_mark_delivered_items_only_marks_ids_from_confirmed_sent_digests()
     test_mark_delivered_items_degrades_safely_with_no_supabase_credentials()
     test_main_only_marks_the_digest_that_actually_sent_not_a_skipped_one()
+    test_mark_seen_rows_delivered_does_nothing_without_a_path_or_sent_digests()
+    test_mark_seen_rows_delivered_writes_only_rows_for_confirmed_companies()
+    test_mark_seen_rows_delivered_degrades_safely_with_no_supabase_credentials()
+    test_mark_seen_rows_delivered_handles_a_missing_or_corrupt_pending_file()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

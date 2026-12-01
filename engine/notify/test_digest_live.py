@@ -178,12 +178,39 @@ def main():
 
     tmp = tempfile.mkdtemp()
     out_path = os.path.join(tmp, "digest.json")
+    pending_path = os.path.join(tmp, "digest_seen_pending.json")
 
     def run(*extra):
-        sys.argv = ["daily_digest.py", "--mode", "live", "--out", out_path, *extra]
+        sys.argv = ["daily_digest.py", "--mode", "live", "--out", out_path,
+                    "--seen-pending-out", pending_path, *extra]
         os.environ["NEXT_PUBLIC_SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "http://fake", "fake-key"
         daily_digest.main()
         return {d["person"]["name"]: d for d in json.load(open(out_path))}
+
+    def pending():
+        """The --seen-pending-out file the last run() wrote - this run's new
+        deadline-reminder/readiness-change seen-store rows, computed but
+        (Finding 528) deliberately NOT yet written to Supabase; see
+        confirm_delivered_for() below for simulating the real pipeline's
+        later, separate send-confirmation step."""
+        return json.load(open(pending_path))
+
+    def confirm_delivered_for(*company_ids):
+        """Simulates send_digest_emails.mark_seen_rows_delivered() - the
+        real deferred write, exercised end-to-end in its own dedicated
+        test (test_send_digest_emails.py). Here, writes the last run's own
+        pending rows straight into ROWS via the exact same MemClient.upsert()
+        this harness already models the real Supabase upsert with, scoped
+        to only the company_id(s) given (a digest confirmed sent this run),
+        the identical scoping mark_seen_rows_delivered() itself applies."""
+        p = pending()
+        mem = MemClient()
+        seen_rows = [r for r in p.get("seen_rows", []) if r.get("company_id") in company_ids]
+        readiness_rows = [r for r in p.get("readiness_rows", []) if r.get("company_id") in company_ids]
+        if seen_rows:
+            mem.upsert("deadline_reminders_seen", seen_rows, "company_id,consumer,seen_key")
+        if readiness_rows:
+            mem.upsert("digest_readiness_seen", readiness_rows, "company_id,field_provenance_id")
 
     print("Live mode, every company scored from its own rows")
     digests = run()
@@ -233,16 +260,34 @@ def main():
     check(g["readiness_changes"] == [] and [c["field_key"] for c in a["readiness_changes"]] == ["company.bee_level"],
           "readiness changes: the architects' pack change goes to the architects only")
 
-    print("Seen stores in the database (0041), not a local file")
-    dl = ROWS.get("deadline_reminders_seen", [])
-    rd = ROWS.get("digest_readiness_seen", [])
+    print("Seen stores: Finding 528 (2026-12-01) - computed, held, NOT written directly by the build step")
+    # Before this fix, this run() alone would already have written both
+    # tables straight to the database - before send_digest_emails.py had
+    # even tried to send a single email. Confirmed that gap is actually
+    # closed, not just moved: ROWS itself must still be empty here.
+    check(not ROWS.get("deadline_reminders_seen") and not ROWS.get("digest_readiness_seen"),
+          f"the build step alone writes NEITHER seen-store table - nothing to confirm delivery for yet "
+          f"({ROWS.get('deadline_reminders_seen')}, {ROWS.get('digest_readiness_seen')})")
+    dl = pending()["seen_rows"]
+    rd = pending()["readiness_rows"]
     check(sorted((r["company_id"], r["kind"]) for r in dl) ==
           [("co-arch", "document"), ("co-arch", "task"), ("co-guard", "document"), ("co-guard", "task")]
           and all(r["consumer"] == "daily_digest" for r in dl),
-          f"deadline items reported -> deadline_reminders_seen rows, per company, consumer daily_digest ({len(dl)})")
+          f"deadline items reported -> held as pending deadline_reminders_seen rows, per company, "
+          f"consumer daily_digest ({len(dl)})")
     check([(r["company_id"], r["field_provenance_id"], r["status"]) for r in rd] == [("co-arch", "fp1", "missing")],
-          f"readiness status -> digest_readiness_seen, under the pack's company ({rd})")
-    check(not os.listdir(tmp) or os.listdir(tmp) == ["digest.json"], "no local seen file written")
+          f"readiness status -> held as a pending digest_readiness_seen row, under the pack's company ({rd})")
+    check(sorted(os.listdir(tmp)) == sorted(["digest.json", "digest_seen_pending.json"]),
+          "no OTHER local seen file written (only the two --out files this run was explicitly given)")
+
+    print("Confirming delivery (simulating send_digest_emails.py's own, separate send step) for BOTH companies")
+    confirm_delivered_for("co-arch", "co-guard")
+    check(sorted((r["company_id"], r["kind"]) for r in ROWS["deadline_reminders_seen"]) ==
+          [("co-arch", "document"), ("co-arch", "task"), ("co-guard", "document"), ("co-guard", "task")],
+          "confirmed-delivered rows, and only those, now actually land in the database")
+    check([(r["company_id"], r["field_provenance_id"], r["status"]) for r in ROWS["digest_readiness_seen"]] ==
+          [("co-arch", "fp1", "missing")],
+          "...same for the readiness-change row, once delivery is confirmed")
 
     print("Live mode with --exclude-test-companies (second run: seen stores read back from the database)")
     calls["profile_from_company_rows"].clear()
@@ -251,12 +296,23 @@ def main():
           "--exclude-test-companies: the test company isn't scored")
     check(all(d["document_expiry"] == [] and d["tender_tasks"] == [] and d["readiness_changes"] == []
               for d in (digests2["thandi@guarding.example"], digests2["pieter@architects.example"])),
-          "second run: nothing reported again (COIDs, tasks, readiness change all seen)")
+          "second run: nothing reported again (COIDs, tasks, readiness change all seen) - only true because "
+          "delivery was confirmed for both companies above; this is what actually exercises the seen-store read")
+    check(pending() == {"seen_rows": [], "readiness_rows": []},
+          "...and this run's own pending file is correctly empty too - nothing new to report, nothing new to defer")
     ROWS["field_provenance"][0]["status"] = "confirmed"
     digests3 = run()
-    check([(c["previous_status"], c["status"]) for c in digests3["pieter@architects.example"]["readiness_changes"]] == [("missing", "confirmed")]
-          and [r["status"] for r in ROWS["digest_readiness_seen"]] == ["confirmed"],
-          "a status change is reported once (missing -> confirmed) and the stored status updated")
+    check([(c["previous_status"], c["status"]) for c in digests3["pieter@architects.example"]["readiness_changes"]] == [("missing", "confirmed")],
+          "a status change is reported once (missing -> confirmed)")
+    check(pending()["readiness_rows"] == [{"company_id": "co-arch", "field_provenance_id": "fp1", "status": "confirmed",
+                                            "updated_at": pending()["readiness_rows"][0]["updated_at"]}],
+          f"...held as a new pending row (not yet written - still Sarel's/send_digest_emails.py's own "
+          f"confirmed-delivery step to do that) ({pending()['readiness_rows']})")
+    check([r["status"] for r in ROWS["digest_readiness_seen"]] == ["missing"],
+          "...and the database's own stored status is UNCHANGED until that delivery is actually confirmed")
+    confirm_delivered_for("co-arch")
+    check([r["status"] for r in ROWS["digest_readiness_seen"]] == ["confirmed"],
+          "...confirmed delivered -> now it updates for real")
 
     print("--no-fetch-documents actually reaches gov_sources (QA-Edge-Case-Findings.md, nineteenth run)")
     # Before this fix, --no-fetch-documents's own help text promised "much

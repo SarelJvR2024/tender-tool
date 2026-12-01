@@ -251,10 +251,21 @@ def load_seen_db(client, consumer=CONSUMER):
     return seen, set(seen)
 
 
-def save_seen_db(client, seen, loaded, consumer=CONSUMER):
-    """Writes every key the find_* functions recorded this run. Every entry
-    carries its company_id (the row is per tenant); one without is skipped
-    with a message rather than guessed. Returns rows written."""
+def pending_seen_rows(seen, loaded, consumer=CONSUMER):
+    """Every key the find_* functions recorded this run that isn't already
+    stored, in save_seen_db()'s own row shape - WITHOUT writing anything.
+    Every entry carries its company_id (the row is per tenant); one without
+    is skipped with a message rather than guessed.
+
+    Split out of save_seen_db() (QA pass, 2026-12-01, notify rotation):
+    a caller whose own "did this actually reach anyone" confirmation comes
+    from a LATER, separate step - daily_digest.py's live-mode build, whose
+    real send is send_digest_emails.py, a different script in a different
+    GitHub Actions step - needs to hold these rows until that confirmation,
+    not write them the moment they're found. See that pipeline's own
+    mark_delivered_items()-shaped fix for why; this function is what makes
+    deferring the actual write possible without re-deriving this exact row
+    shape a second time."""
     rows = []
     for k, e in seen.items():
         if k in loaded or not isinstance(e, dict):
@@ -264,10 +275,32 @@ def save_seen_db(client, seen, loaded, consumer=CONSUMER):
             continue
         rows.append({"company_id": e["company_id"], "consumer": consumer, "seen_key": k,
                      "kind": e.get("kind") or "unknown", "first_seen": e.get("first_seen")})
+    return rows
+
+
+def write_seen_rows(client, rows):
+    """Writes rows already computed by pending_seen_rows() - the actual
+    Supabase upsert, split out the same pass and for the same reason, so a
+    caller can compute the rows now and write them only later, once
+    delivery is confirmed. Returns rows written."""
     for i in range(0, len(rows), 200):
         client.upsert(SEEN_TABLE, rows[i:i + 200], "company_id,consumer,seen_key")
-    loaded.update(r["seen_key"] for r in rows)
     return len(rows)
+
+
+def save_seen_db(client, seen, loaded, consumer=CONSUMER):
+    """Writes every key the find_* functions recorded this run, immediately -
+    unchanged contract, still correct for this module's OWN main() (which
+    builds and prints/writes its own report directly, with no separate,
+    later "did it actually reach anyone" step to defer to). Composes
+    pending_seen_rows()/write_seen_rows() above; a caller that DOES have a
+    separate, later send-confirmation step (daily_digest.py's live-mode
+    pipeline) should call those two directly instead, so the write can wait
+    for that confirmation - see pending_seen_rows()'s own docstring."""
+    rows = pending_seen_rows(seen, loaded, consumer)
+    n = write_seen_rows(client, rows)
+    loaded.update(r["seen_key"] for r in rows)
+    return n
 
 
 def days_until(date_str, today):

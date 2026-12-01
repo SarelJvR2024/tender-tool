@@ -23,16 +23,31 @@
 #     workflow cannot write or delete anything in the real database" - that
 #     was never quite true, confirmed false by reading the actual code: it
 #     writes deadline_reminders_seen/digest_readiness_seen seen-store rows
-#     every run): the build step writes those seen-store rows; the SEND step
-#     ALSO now needs these same two secrets (added this pass) so
-#     send_digest_emails.py can mark a re-assessed tender/tender update as
-#     digested right after confirming it actually sent - moved here from the
-#     build step, which used to mark both unconditionally before any send
-#     was even attempted (see send_digest_emails.py's own
-#     mark_delivered_items() for the fix and why). Without these two
-#     secrets on the send step specifically, emails still send fine, but
-#     those two items go un-marked and are safely carried again tomorrow
-#     rather than lost - see that function's own docstring.
+#     every run): the SEND step ALSO now needs these same two secrets (added
+#     that pass) so send_digest_emails.py can mark a re-assessed tender/
+#     tender update as digested right after confirming it actually sent -
+#     moved here from the build step, which used to mark both
+#     unconditionally before any send was even attempted (see
+#     send_digest_emails.py's own mark_delivered_items() for the fix and
+#     why). Without these two secrets on the send step specifically, emails
+#     still send fine, but those two items go un-marked and are safely
+#     carried again tomorrow rather than lost - see that function's own
+#     docstring.
+#   Correction, 2026-12-01 (Finding 528): the paragraph above was itself
+#     half-stale - the build step no longer writes deadline_reminders_seen/
+#     digest_readiness_seen rows at all. Those two had the IDENTICAL
+#     "claimed before the send was confirmed" gap the 2026-11-06 fix above
+#     closed for tender updates/re-assessed tenders, just never audited for
+#     it in that pass: the build step found them due and wrote them to
+#     Supabase immediately, before this job's own SEND step had even run,
+#     so a Resend outage, a bad key, or a cancelled send step after the
+#     build step permanently and silently lost that compliance reminder.
+#     The build step now only computes which rows WOULD be written
+#     (--seen-pending-out) without writing them; the SEND step writes them
+#     for real, via send_digest_emails.py's own new
+#     mark_seen_rows_delivered(), gated on which company(ies) it actually
+#     confirms a digest reached this run - see that function's own
+#     docstring.
 #   RESEND_API_KEY, DIGEST_FROM_ADDRESS - see send_digest_emails.py's own
 #     docstring ("REQUIRED SETUP") for how to get these. Until both are set,
 #     this workflow still runs safely and still goes green: send_digest_emails.py
@@ -144,14 +159,18 @@ jobs:
         env:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python3 engine/notify/daily_digest.py --mode live --out digest_report.json
+        run: >
+          python3 engine/notify/daily_digest.py --mode live --out digest_report.json
+          --seen-pending-out digest_seen_pending.json
 
       - name: Upload the built digest JSON (debugging aid, kept a week)
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
           name: digest_report
-          path: digest_report.json
+          path: |
+            digest_report.json
+            digest_seen_pending.json
           retention-days: 7
           if-no-files-found: ignore
 
@@ -160,13 +179,18 @@ jobs:
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
           DIGEST_FROM_ADDRESS: ${{ secrets.DIGEST_FROM_ADDRESS }}
           # Added this pass (see header comment above): needed so this step
-          # can mark a re-assessed tender/tender update as digested right
-          # after confirming the email carrying it actually sent, instead of
-          # that happening unconditionally in the build step above before
-          # any send was attempted.
+          # can mark a re-assessed tender/tender update as digested, and
+          # (Finding 528, 2026-12-01) write the deadline-reminder/readiness-
+          # change seen-store rows daily_digest.py's build step computed but
+          # deliberately did not write, right after confirming the email
+          # carrying each one actually sent - instead of any of that
+          # happening unconditionally in the build step before any send was
+          # attempted.
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python3 engine/notify/send_digest_emails.py digest_report.json
+        run: >
+          python3 engine/notify/send_digest_emails.py digest_report.json
+          --seen-pending digest_seen_pending.json
 
       # Two steps, not one if: always() - GitHub Actions has no single
       # "did the job pass" value available mid-job, only the success()/

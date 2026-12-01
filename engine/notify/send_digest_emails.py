@@ -42,9 +42,15 @@ batch" rule as watch_new_tenders.py's document fetch and
 discovered_opportunity_documents' downloads (migration 0071).
 
 Usage:
-    python3 daily_digest.py --mode live --out digest_report.json
-    python3 send_digest_emails.py digest_report.json
-        (requires RESEND_API_KEY; DIGEST_FROM_ADDRESS strongly recommended)
+    python3 daily_digest.py --mode live --out digest_report.json --seen-pending-out digest_seen_pending.json
+    python3 send_digest_emails.py digest_report.json --seen-pending digest_seen_pending.json
+        (requires RESEND_API_KEY; DIGEST_FROM_ADDRESS strongly recommended.
+        --seen-pending writes daily_digest.py's deadline-reminder/readiness-
+        change seen-store rows for real, once this confirms a digest
+        actually reached each row's own company - see mark_seen_rows_delivered().
+        Omit it (or the matching --seen-pending-out on the build step) and
+        those two sections are simply never marked seen at all, so they're
+        reported again every run until that's wired up - safe, if noisy.)
 
     python3 send_digest_emails.py digest_report.json --dry-run
         (never POSTs to Resend, regardless of RESEND_API_KEY - prints what
@@ -65,6 +71,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import company_profiles  # noqa: E402
 import discovery_downgrades  # noqa: E402
 import watch_tender_updates  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "compliance"))
+import watch_deadlines  # noqa: E402
 
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 
@@ -407,9 +415,116 @@ def mark_delivered_items(sent_digests):
                                  f"as digested after a confirmed send: {type(e).__name__}: {e}", "warning")
 
 
+# This script's own source of truth for daily_digest.READINESS_TABLE
+# (migration 0041) - duplicated rather than imported (importing daily_digest.py
+# here for one string constant would pull in its entire, much heavier import
+# chain - etenders_national/gov_sources/tender_changes/assess_tender/etc. -
+# into this deliberately lightweight send script, which this module's own
+# docstring already says never re-reads Supabase/scores tenders). A fixed
+# Postgres table name, not business logic that could drift independently.
+READINESS_SEEN_TABLE = "digest_readiness_seen"  # 0041
+
+
+def mark_seen_rows_delivered(seen_pending_path, sent_digests):
+    """Finding 528 (QA pass, 2026-12-01, notify rotation): daily_digest.py
+    used to write deadline_reminders_seen/digest_readiness_seen rows
+    unconditionally, in its own build step, the moment a document/
+    registration-expiry or readiness-change reminder was found due - before
+    a single digest had even been built, let alone sent by THIS script, in
+    its own later, separate Actions step. The exact same "claimed a one-
+    time token before the send was confirmed" shape mark_delivered_items()
+    above already fixes for tender updates/re-assessed tenders - these two
+    seen-stores had the identical gap and were simply never audited for it
+    in that pass.
+
+    daily_digest.py now computes the rows it WOULD write (never writing
+    them) and hands them over via --seen-pending-out; this function writes
+    them for real, but only the rows whose own company_id had at least one
+    digest THIS RUN CONFIRMED SENT - the same per-company scope these two
+    seen-stores already use everywhere else (document_expiry/
+    readiness_changes are company-wide signals, shown to however many
+    people at that company have a visible role for them, not a single
+    recipient's own one-time token like a tender update/downgrade is) - so
+    "at least one person at this company actually received this run's
+    digest" is the correct granularity here, not an approximation of it.
+
+    Never raises: a missing/unreadable --seen-pending-out file, or a
+    Supabase write failure, means these rows are simply not marked seen -
+    the safe direction, same as mark_delivered_items() above. Nothing here
+    is written if nothing was sent (sent_digests empty) or no pending file
+    was given (seen_pending_path is None) - both leave every row to be
+    found due again tomorrow, a harmless duplicate, never a silent loss."""
+    if not seen_pending_path or not sent_digests:
+        return
+    try:
+        pending = json.load(open(seen_pending_path))
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"NOTE: could not read {seen_pending_path!r} ({e}) - this run's deadline-reminder/readiness-change "
+              "seen-store rows were not written. They'll be found due again tomorrow (a harmless duplicate), "
+              "never silently lost.")
+        system_alerts.record("digest_send", f"Could not read the pending seen-rows file ({seen_pending_path}) "
+                             f"after a confirmed send: {type(e).__name__}: {e}", "warning")
+        return
+    seen_rows = pending.get("seen_rows") or []
+    readiness_rows = pending.get("readiness_rows") or []
+    if not seen_rows and not readiness_rows:
+        return
+
+    sent_company_ids = {d["_company_id"] for d in sent_digests if d.get("_company_id")}
+    deliver_seen = [r for r in seen_rows if r.get("company_id") in sent_company_ids]
+    deliver_readiness = [r for r in readiness_rows if r.get("company_id") in sent_company_ids]
+    skipped = (len(seen_rows) - len(deliver_seen)) + (len(readiness_rows) - len(deliver_readiness))
+    if skipped:
+        print(f"  {skipped} pending seen-store row(s) held back (their own company had no confirmed send this "
+              "run) - will be found due again, not lost.")
+    if not deliver_seen and not deliver_readiness:
+        return
+
+    client = company_profiles.RestClient.from_env()
+    if client is None:
+        print(f"NOTE: {len(deliver_seen)} deadline-reminder and {len(deliver_readiness)} readiness-change seen-store "
+              "row(s) were confirmed delivered today but could not be written - NEXT_PUBLIC_SUPABASE_URL/"
+              "SUPABASE_SERVICE_ROLE_KEY aren't set in this step. They'll be found due again tomorrow (a harmless "
+              "duplicate), never silently lost.")
+        system_alerts.record(
+            "digest_send",
+            f"Confirmed delivery for {len(deliver_seen)} deadline-reminder/{len(deliver_readiness)} readiness-change "
+            "seen-store row(s) but could not write them - Supabase credentials are not set for this step. They will "
+            "be carried again tomorrow (safe), but this should be fixed so the write actually happens.",
+            "warning",
+        )
+        return
+
+    if deliver_seen:
+        try:
+            watch_deadlines.write_seen_rows(client, deliver_seen)
+            print(f"  marked {len(deliver_seen)} deadline-reminder seen-store row(s) as reported (confirmed sent today)")
+        except Exception as e:
+            print(f"WARNING: could not write {len(deliver_seen)} deadline-reminder seen-store row(s) ({e}) - "
+                  "they will be found due again tomorrow.")
+            system_alerts.record("digest_send", f"Could not write {len(deliver_seen)} deadline-reminder seen-store "
+                                 f"row(s) after a confirmed send: {type(e).__name__}: {e}", "warning")
+
+    if deliver_readiness:
+        try:
+            for i in range(0, len(deliver_readiness), 200):
+                client.upsert(READINESS_SEEN_TABLE, deliver_readiness[i:i + 200], "company_id,field_provenance_id")
+            print(f"  marked {len(deliver_readiness)} readiness-change seen-store row(s) as reported (confirmed sent today)")
+        except Exception as e:
+            print(f"WARNING: could not write {len(deliver_readiness)} readiness-change seen-store row(s) ({e}) - "
+                  "they will be found due again tomorrow.")
+            system_alerts.record("digest_send", f"Could not write {len(deliver_readiness)} readiness-change "
+                                 f"seen-store row(s) after a confirmed send: {type(e).__name__}: {e}", "warning")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("digest_json", help="the --out file daily_digest.py wrote")
+    ap.add_argument("--seen-pending", default=None,
+                     help="the --seen-pending-out file daily_digest.py wrote (deadline-reminder/readiness-change "
+                          "seen-store rows this run found due, not yet written to Supabase) - written for real "
+                          "here, only for the company(ies) this run actually confirms a digest reached. Omit to "
+                          "skip writing them at all (they'll be found due again next run, never lost).")
     ap.add_argument("--dry-run", action="store_true",
                      help="never POSTs to Resend regardless of RESEND_API_KEY - just prints what would be sent")
     args = ap.parse_args()
@@ -474,6 +589,7 @@ def main():
 
     if not args.dry_run:
         mark_delivered_items(sent_digests)
+        mark_seen_rows_delivered(args.seen_pending, sent_digests)
 
 
 if __name__ == "__main__":
