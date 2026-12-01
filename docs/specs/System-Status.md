@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-12-01, standing QA/robustness review): non-SANRAL pack rotation, 17th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: SANRAL pack, discovery, worker/job-queue and compliance/reminders had all just reached 17 laps (this session's own prior four cycles, PRs #387/#386/#385/#384); the other two areas were tied at 16 - non-SANRAL pack's own PR #381 (created 2026-11-30T12:49:33Z) was the oldest by `created_at` of that tied cohort - picked non-SANRAL pack for its 17th lap.
+
+Read `engine/general/submission_plan.py` end to end, adversarially - a different file from the 16th lap's own `fill_flat_pdf.py`. Traced its `_form_gap_prefixes` filter (skips a `requirements.py`-generated gap that's just a per-form restatement of a step already shown) against `requirements.py`'s own real gap-generation code line by line. Found a real asymmetry: `requirements.py` only emits the "must be completed by hand" gap line for a `by_hand` form when `FORMS[f["code"]][1] == "fill"` (line 1648), but `submission_plan.py`'s own prefix-builder includes EVERY `by_hand`-status form regardless of that second condition. Confirmed this is harmless, not a bug: the prefix is only ever used to SKIP a gap that actually starts with it; for a `by_hand` form where `FORMS[code][1] != "fill"`, `requirements.py` never generates that gap text at all, so the extra, over-inclusive prefix in `submission_plan.py`'s tuple never matches anything real - no gap is ever wrongly dropped, and the form's own step is still correctly shown via `_form_step()` regardless. The "must be completed by hand"/"is a flat PDF" prefix TEXT itself (the string literal, not the generating condition) is confirmed byte-for-byte identical between the two files - no drift there either.
+
+Ran `test_submission_plan.py` live - 0 failures, real exit code (`ALL PASSED`).
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in `submission_plan.py` after real, adversarial reading and live execution; the one promising cross-file-drift lead (the gap-prefix filter's own generating condition) was traced byte-for-byte against `requirements.py`'s real code and confirmed harmless by construction - over-inclusive, never under-inclusive. No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
