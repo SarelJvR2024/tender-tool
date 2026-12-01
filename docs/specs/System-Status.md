@@ -197,6 +197,18 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-12-01, standing QA/robustness review): SANRAL pack rotation, 17th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: discovery, worker/job-queue and compliance/reminders had all just reached 17 laps (this session's own prior three cycles, PRs #386/#385/#384); the other four areas were tied at 16 - SANRAL pack's own PR #380 (created 2026-11-30T09:51:51Z) was the oldest by `created_at` of that tied cohort - picked SANRAL pack for its 17th lap.
+
+Read `engine/pack/process_pack_jobs.py` end to end, adversarially - the largest file in this area, not the specific focus of the 16th lap (which checked `assemble_pack.py`). Checked `adapt_company()`/`adapt_person()`'s own `_num()` helper for the exact bool-is-int-subclass gotcha this window's own Findings 524/526 found twice in the CV-extraction LLM path - confirmed it does NOT apply here: every value `_num()` touches (`black_ownership_pct`, `value_rm`, etc.) comes straight from a real Postgres numeric column (not untrusted LLM JSON), and Postgres itself cannot store a literal boolean in a numeric column - a different, much safer data path than the CV-extraction one. Re-verified `fail_stale_jobs()`'s own write-side guard (Finding 454, already landed on `main`) is still present and correct. Traced `sync_position_suggestions()`'s `sets.get(pack["company_id"]) or sets.get(None) or []` fallback for a possible empty-list-vs-None confusion - confirmed `by_tender[tid][company_id]` can never be an empty list by construction (`setdefault(..., []).append(r)` only ever creates an entry alongside a real appended row), so the `or` fallback is safe.
+
+Ran `test_process_pack_jobs.py` live - 0 failures, real exit code.
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in `process_pack_jobs.py` after real, adversarial reading and live execution; the one promising LLM-adjacent-gotcha lead was checked against the real data path (Postgres numeric columns, not untrusted model JSON) and confirmed not to apply here. No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
