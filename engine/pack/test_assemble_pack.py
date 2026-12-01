@@ -181,11 +181,31 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_excel_date_survives_an_out_of_range_numeric_serial():
+    """QA Finding 527 (2026-12-01): _excel_date()'s own int/float branch had
+    no guard at all - unlike the string branch two lines below it, which
+    already falls back to None on a genuinely unreadable value. A
+    SETUP!C3 cell holding an out-of-range numeric value (a fat-fingered
+    extra digit, a barcode/ID pasted into the wrong cell) raised a bare,
+    uncaught OverflowError straight out of build_submission_pack()'s own
+    unguarded call site (line ~263) instead - reachable in the real pack
+    build whenever the tender's own DB closing_date is empty and this
+    SETUP!C3 fallback is actually used. suggest_pack.py's independently-
+    written sibling of this exact function had the identical gap, fixed
+    the same pass."""
+    print("_excel_date(): an out-of-range numeric serial (overflow) falls back to None, same as any other unreadable value")
+    for bad in (1e20, -1e20, float("inf")):
+        check(f"an out-of-range serial ({bad!r}) returns None, not a raw OverflowError", ap._excel_date(bad) is None)
+    check("an ordinary numeric serial is completely unaffected",
+          ap._excel_date(46356) == real_datetime.date(2026, 11, 30))
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_excel_date_survives_an_out_of_range_numeric_serial()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
