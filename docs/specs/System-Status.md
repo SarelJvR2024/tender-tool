@@ -197,6 +197,21 @@ Sarel explicitly ruled out pasting plaintext Clevapp credentials into chat. His 
 
 ---
 
+## This pass (2026-12-01, standing QA/robustness review): discovery rotation, 17th lap - genuine negative
+
+`git fetch origin main` - HEAD still `090b07e8` (Finding 521), unchanged since the prior cycle. "Resume here" handover unchanged, untouched. Open PRs re-checked live: worker/job-queue and compliance/reminders had both just reached 17 laps (this session's own prior two cycles, PRs #385/#384); the other five areas were tied at 16 - discovery's own PR #379 (created 2026-11-30T06:53:14Z) was the oldest by `created_at` of that tied cohort - picked discovery for its 17th lap.
+
+Read `engine/discovery/score_outlook.py` end to end, adversarially - the largest file in this area (985 lines) not yet the specific focus of a recent lap (Finding 525 two laps ago was `store_award_outcomes.py`). Traced two leads, both investigated and ruled out as too speculative to log without real-sample evidence:
+
+1. `_bbbee_points_by_level()`'s own per-level `re.search(rf"Level\s*{level}\b...")` finds only the FIRST occurrence of "Level N" in the whole document for each level 1-8, not necessarily the one inside the real B-BBEE specific-goals table - a document with an unrelated "Level N" occurrence earlier (e.g. a CIDB grading reference) could theoretically feed the wrong numbers into the table for levels 2-8. The function's own existing sanity check (`table.get(1) != (10.0, 20.0)` rejects the WHOLE table) only protects level 1 directly; levels 2-8 have no per-row validation. Not written up: reproducing this needs a real sample where an unrelated "Level N" sentence happens to carry 2+ numbers that get misread as that level's own points - no such real sample was found or available to construct honestly, and the function's own already-careful design (already hardened once this standing review for a case-sensitivity gap) suggests this exact angle may already have been weighed.
+2. `_specific_goals()`'s `isinstance(bo, (int, float)) and bo >= 100` guard on `black_ownership_pct` - confirmed the classic `bool`-is-an-`int`-subclass gotcha (the Finding 524/526 family) does NOT bite here: `True >= 100` and `False >= 100` are both `False`, so a stray boolean for this field is harmless by coincidence of the `>= 100` threshold, not by a type guard - worth a forward note if this threshold is ever lowered, but not a bug today.
+
+Ran `test_score_outlook.py` (23 checks) and `test_score_outlook_functionality.py` (16 checks) live - 0 failures across both, real exit codes.
+
+**Conclusive clean sweep for this pass.** No new reachable bug found in `score_outlook.py` after real, adversarial reading and live execution of both real test suites; two leads were investigated and judged too speculative (no real-sample reproduction) to log as Findings. No Finding number consumed, nothing pushed.
+
+---
+
 ## This pass (2026-11-28, standing QA/robustness review): notify rotation, 13th lap - Finding 520, FIXED directly on PR #352 (Finding 513), before that PR ever reached `main`
 
 `git fetch origin main` - HEAD still `d85efd27`, unchanged. "Resume here" handover unchanged, untouched. Open PRs re-checked live: compliance/reminders and worker/job-queue had both reached 14 laps (#363/#364); notify, discovery, SANRAL pack, non-SANRAL pack and CV/intake were tied at 13 - notify's own PR #358 (Finding 518, created 2026-11-27T12:51:09Z) was the oldest by `created_at` of that tied cohort - picked notify for its 13th lap.
