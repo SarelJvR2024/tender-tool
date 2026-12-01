@@ -246,14 +246,14 @@ def load_readiness_seen_db(client):
     return seen, dict(seen)
 
 
-def save_readiness_seen_db(client, seen, loaded, owners):
-    """Upserts every prov:: status that is new or changed. `owners` maps a
-    prov:: key to its company (find_readiness_changes fills it from the
-    row's tender pack) - None when the field_provenance row's own
-    tender_pack_id didn't resolve to a pack (tender_pack_id is NOT NULL and
-    cascades, so this only happens if the pack was deleted in the narrow
-    window between find_readiness_changes()'s two Supabase reads). Returns
-    rows written.
+def pending_readiness_seen_rows(seen, loaded, owners):
+    """Every prov:: status that is new or changed, in save_readiness_seen_db()'s
+    own row shape - WITHOUT writing anything. `owners` maps a prov:: key to
+    its company (find_readiness_changes fills it from the row's tender
+    pack) - None when the field_provenance row's own tender_pack_id didn't
+    resolve to a pack (tender_pack_id is NOT NULL and cascades, so this
+    only happens if the pack was deleted in the narrow window between
+    find_readiness_changes()'s two Supabase reads).
 
     QA pass, 2026-10-29: that case used to vanish with zero trace - skipped
     here with no print/alert at all, unlike watch_deadlines.save_seen_db()'s
@@ -261,7 +261,12 @@ def save_readiness_seen_db(client, seen, loaded, owners):
     identical shape of problem (a seen entry nobody can attribute to a
     company). Matched here so an operator reading the run's output can
     actually see why one fewer row was written than changes were found,
-    instead of the write just silently being one short."""
+    instead of the write just silently being one short.
+
+    Split out of save_readiness_seen_db() (QA pass, 2026-12-01, notify
+    rotation) for the identical reason watch_deadlines.pending_seen_rows()
+    was just split out of save_seen_db() - see that function's own
+    docstring."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     rows = []
     for k, v in seen.items():
@@ -271,10 +276,30 @@ def save_readiness_seen_db(client, seen, loaded, owners):
             print(f"  (seen key {k!r} has no company - not stored)")
             continue
         rows.append({"company_id": owners[k], "field_provenance_id": k.split("::", 1)[1], "status": v, "updated_at": now})
+    return rows
+
+
+def write_readiness_seen_rows(client, rows):
+    """Writes rows already computed by pending_readiness_seen_rows() - the
+    actual Supabase upsert, split out the same pass and for the same reason.
+    Returns rows written."""
     for i in range(0, len(rows), 200):
         client.upsert(READINESS_TABLE, rows[i:i + 200], "company_id,field_provenance_id")
-    loaded.update({f"prov::{r['field_provenance_id']}": r["status"] for r in rows})
     return len(rows)
+
+
+def save_readiness_seen_db(client, seen, loaded, owners):
+    """Upserts every prov:: status that is new or changed, immediately -
+    unchanged contract (still what this file's own tests call directly).
+    Composes pending_readiness_seen_rows()/write_readiness_seen_rows()
+    above; main()'s own live-mode pipeline calls those two directly
+    instead, deferring the actual write until send_digest_emails.py
+    confirms delivery - see pending_readiness_seen_rows()'s own docstring.
+    Returns rows written."""
+    rows = pending_readiness_seen_rows(seen, loaded, owners)
+    n = write_readiness_seen_rows(client, rows)
+    loaded.update({f"prov::{r['field_provenance_id']}": r["status"] for r in rows})
+    return n
 
 
 # ---------------------------------------------------------------------------
@@ -760,6 +785,11 @@ def main():
                      help="live mode: leave companies flagged is_test_company out of the tender scoring "
                           "(default: scored like every other company, same as the Discovery feed)")
     ap.add_argument("--out", default=None, help="write the full list of per-person digests to this JSON file")
+    ap.add_argument("--seen-pending-out", default=None,
+                     help="live mode: write this run's new document/registration-expiry and readiness-change "
+                          "seen-store rows here (not to Supabase - see pending_seen_rows()'s own docstring for "
+                          "why), so send_digest_emails.py can write them for real, and only for the company(ies) "
+                          "it actually confirmed a digest reached, once it knows that")
     args = ap.parse_args()
 
     url = os.environ.get("NEXT_PUBLIC_SUPABASE_URL")
@@ -890,10 +920,33 @@ def main():
             system_alerts.record("digest", f"The daily digest could not track listing changes: {type(e).__name__}: {e}",
                                  "error", exc=e)
 
+    # QA pass, 2026-12-01 (notify rotation, 18th lap, Finding 528): this used
+    # to call watch_deadlines.save_seen_db()/save_readiness_seen_db() right
+    # here, unconditionally - writing both seen-stores to Supabase the
+    # moment a due item was found, before a single digest had even been
+    # BUILT (the roster loop below), let alone actually sent. That's the
+    # exact "claimed a one-time token before the send was confirmed" shape
+    # this file's own tender_updates/reassessed_tenders sections were fixed
+    # for (2026-11-06, see the comment at this file's own `digests.append(d)`
+    # call below) - this pipeline's real send, send_digest_emails.py, is a
+    # SEPARATE script in a LATER, SEPARATE GitHub Actions step, so a Resend
+    # outage, a bad API key, or a cancelled/timed-out send step after this
+    # point permanently and silently lost that document/registration-expiry
+    # or readiness-change reminder - it would never be reported again (each
+    # is a one-shot alert per status, see watch_deadlines._expiry_window()'s
+    # own docstring), even though nobody ever actually received it. Fixed
+    # the same way: compute the rows that WOULD be written (never writing
+    # them here), and hand them to send_digest_emails.py via --seen-pending-out
+    # for it to write for real, only once it knows which company(ies)
+    # actually got a digest delivered this run - see its own
+    # mark_seen_rows_delivered() for the other half of this fix.
+    pending_seen, pending_readiness = [], []
     if mode == "live":
-        n = (watch_deadlines.save_seen_db(client, seen, seen_loaded, DIGEST_CONSUMER)
-             + save_readiness_seen_db(client, readiness_seen, readiness_loaded, owners))
-        print(f"  Seen stores: deadline_reminders_seen ({DIGEST_CONSUMER}) + {READINESS_TABLE} - {n} row(s) written")
+        pending_seen = watch_deadlines.pending_seen_rows(seen, seen_loaded, DIGEST_CONSUMER)
+        pending_readiness = pending_readiness_seen_rows(readiness_seen, readiness_loaded, owners)
+        print(f"  Seen stores pending (not yet written - held for confirmed delivery): "
+              f"deadline_reminders_seen ({DIGEST_CONSUMER}) + {READINESS_TABLE} - "
+              f"{len(pending_seen) + len(pending_readiness)} row(s)")
 
     digests, totals = [], {}
     for p in roster:
@@ -912,6 +965,13 @@ def main():
             for k, v in signals.items():
                 totals.setdefault(k, {})[ckey] = len(v)
             d = build_digest_for_person(p, signals)
+            # Carried so send_digest_emails.py knows which company(ies) it
+            # actually confirmed a digest reached this run, for the deferred
+            # seen-store write above (pending_seen/pending_readiness) - see
+            # that script's own mark_seen_rows_delivered(). Not shown in the
+            # printed "sections" list below (added to that exclusion tuple).
+            if mode == "live":
+                d["_company_id"] = p["company_id"]
             # _delivered_downgrades/_delivered_tender_updates (if present)
             # are deliberately NOT popped here and NOT acted on in this
             # script at all - see the finding below for why marking these
@@ -961,23 +1021,38 @@ def main():
     # reminders, operational alerts, returnables/compliance/discovered-
     # tenders/scout-alert digests) has already been fixed for exactly this
     # "claim the one-time token before confirming the send" shape - this
-    # pass found these were the two remaining instances, in the one script
-    # where "claim" and "send" aren't even two lines in the same function
-    # but two different scripts in two different Actions steps. Marking has
-    # moved to send_digest_emails.py, keyed off which digests it actually
+    # pass found these as two instances of it, in the one script where
+    # "claim" and "send" aren't even two lines in the same function but two
+    # different scripts in two different Actions steps. Marking has moved
+    # to send_digest_emails.py, keyed off which digests it actually
     # confirms sent (status == "sent") - see that module for the real write.
     # The safe default on either side of that boundary is now "carry it
     # again tomorrow" (a harmless duplicate) rather than "lose it for good".
+    #
+    # Correction (QA pass, 2026-12-01, Finding 528): this comment used to
+    # claim these were "the two remaining instances" of the bug class in
+    # this file - wrong. The document_expiry/readiness_changes seen-stores,
+    # saved a few lines above THIS comment's own original call site (see
+    # the "pending_seen/pending_readiness" block above), had the identical
+    # gap and were never audited for it in that pass - fixed the same way,
+    # the same pass this correction was written.
 
     print(f"\n{len(digests)} per-person digest(s) built ({mode} mode):")
     for d in digests:
-        shown = sorted(k for k in d if k not in ("person", "company_name", "generated_at"))
+        shown = sorted(k for k in d if k not in ("person", "company_name", "generated_at", "_company_id"))
         print(f"  {d['person']['name']!r:<24} role={d['person']['tender_role']:<11} sections={shown}")
 
     if args.out:
         with open(args.out, "w") as f:
             json.dump(digests, f, indent=2)
         print(f"\nWrote {args.out}")
+
+    if args.seen_pending_out:
+        with open(args.seen_pending_out, "w") as f:
+            json.dump({"seen_rows": pending_seen, "readiness_rows": pending_readiness}, f, indent=2)
+        print(f"Wrote {args.seen_pending_out} ({len(pending_seen)} deadline-reminder row(s), "
+              f"{len(pending_readiness)} readiness-change row(s) - held for send_digest_emails.py "
+              "to write only once it confirms a digest actually reached each row's own company)")
 
     return digests
 
