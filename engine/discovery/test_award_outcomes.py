@@ -59,6 +59,16 @@ cases = {
     "-R 45 000.00": -45000.0,
     "(R 45 000.00)": -45000.0,
     "(1 234,50)": -1234.50,
+    # QA pass, 2026-12-02 (Finding 529): bool is a subclass of int in
+    # Python, so a stray True/False (a real Excel boolean-typed cell,
+    # boq_extraction.py's own reachable case - a checkbox-style data-
+    # validation cell, or "TRUE"/"FALSE" typed literally, landing in a
+    # Rate/Amount/Quantity column) used to come back as the fabricated
+    # amount 1.0/0.0 instead of None, the same "silently wrong, not
+    # honestly unreadable" shape this module's own docstring explicitly
+    # promises never to produce.
+    True: None,
+    False: None,
 }
 for raw, want in cases.items():
     got = ao.parse_rand(raw)

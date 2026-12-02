@@ -45,9 +45,20 @@ class ExcelError(str):
     distinct from a plain string value landing in the same spot."""
 
 
+class ExcelBool:
+    """Marks a cell as a real Excel BOOLEAN (t="b") - a checkbox-style
+    data-validation cell, or "TRUE"/"FALSE" typed literally (Excel stores
+    that as a boolean cell, not text) - distinct from a plain numeric or
+    string value landing in the same spot. ExcelBool(True)/ExcelBool(False)."""
+    def __init__(self, value):
+        self.value = value
+
+
 def _cell_xml(ref, value):
     if isinstance(value, ExcelError):
         return f'<c r="{ref}" t="e"><v>{value}</v></c>'
+    if isinstance(value, ExcelBool):
+        return f'<c r="{ref}" t="b"><v>{1 if value.value else 0}</v></c>'
     if isinstance(value, str):
         escaped = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         return f'<c r="{ref}" t="inlineStr"><is><t>{escaped}</t></is></c>'
@@ -265,6 +276,35 @@ def test_formula_error_cell_is_null_not_a_fabricated_zero():
     check(item["amount_zar"] is None, f"a #DIV/0! amount must be null, not a fabricated 0.0 - got {item['amount_zar']!r}")
 
 
+def test_boolean_cell_in_a_numeric_column_is_null_not_a_fabricated_one_or_zero():
+    """QA pass, 2026-12-02 (Finding 529): sanral_fill.Workbook.sheet_grid()
+    genuinely decodes a real Excel boolean-typed cell (t="b") into a Python
+    bool - the same decode rules cached() already uses. award_outcomes.
+    parse_rand()'s own isinstance(raw, (int, float)) check used to accept a
+    stray True/False the same as any other number (bool is a subclass of
+    int in Python), silently fabricating rate_zar: 1.0 / amount_zar: 0.0
+    for a cell that was never a rand amount at all - a buyer's own BOQ
+    template can hold one in a Rate/Amount/Quantity column (a checkbox-
+    style data-validation cell, or "TRUE"/"FALSE" typed literally). The
+    exact same sibling-gap shape as the #DIV/0! fix just above: one
+    malformed-cell-type guard present, the other missing."""
+    data = make_workbook_bytes({"BOQ": [
+        ["Description", "Unit", "Qty", "Rate", "Amount"],
+        ["Excavate trenches in all materials", "m3", 120, ExcelBool(True), 10260],
+        ["Supply and lay 300mm diameter pipe", "m", 450, 650, ExcelBool(False)],
+    ]})
+    result = boq.parse_boq_workbook(io.BytesIO(data))
+    check(len(result["items"]) == 2, f"both rows should still be kept (quantity/rate is real on each) - "
+                                      f"got {result['items']}")
+    first, second = result["items"]
+    check(first["quantity"] == 120, f"quantity should be read normally, got {first['quantity']!r}")
+    check(first["rate_zar"] is None, f"a boolean True rate must be null, not a fabricated 1.0 - got {first['rate_zar']!r}")
+    check(first["amount_zar"] == 10260, f"amount should be read normally, got {first['amount_zar']!r}")
+    check(second["rate_zar"] == 650, f"rate should be read normally, got {second['rate_zar']!r}")
+    check(second["amount_zar"] is None,
+          f"a boolean False amount must be null, not a fabricated 0.0 - got {second['amount_zar']!r}")
+
+
 def test_all_lump_sum_preliminaries_bill_is_not_rejected():
     """A genuine Preliminaries & General bill (and some smaller tenders'
     ENTIRE priced schedule) is routinely all lump-sum - a real rand Amount on
@@ -345,6 +385,7 @@ def main():
     test_skips_cover_sheet_and_finds_the_real_table_on_a_later_sheet()
     test_unreadable_file_returns_honest_note_never_crashes()
     test_formula_error_cell_is_null_not_a_fabricated_zero()
+    test_boolean_cell_in_a_numeric_column_is_null_not_a_fabricated_one_or_zero()
     test_real_item_description_starting_with_the_word_total_is_not_dropped_as_a_subtotal_row()
     test_negative_omission_credit_line_keeps_its_sign()
     print(f"\n{len(FAILS)} failure(s)")
