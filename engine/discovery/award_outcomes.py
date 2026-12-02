@@ -109,10 +109,25 @@ def parse_rand(raw):
     value via the int/float branch above, never its display format, so its
     sign was never at risk; this only ever mattered for a text-typed cell or
     an HTML table value, exactly the shape this function's own docstring
-    says these numbers are seen in live."""
+    says these numbers are seen in live.
+
+    `not isinstance(raw, bool)` matters: bool is a subclass of int in
+    Python, so a stray True/False value silently became the bogus amount
+    1.0/0.0 instead of being rejected as the clearly-wrong type it is.
+    QA pass, 2026-12-02 (Finding 529): confirmed live and reachable through
+    this function's own boq_extraction.py caller - sanral_fill.Workbook.
+    sheet_grid() genuinely decodes a real Excel boolean-typed cell (<c
+    t="b">) into a Python bool (same decode rules cached() already uses),
+    and a buyer's own BOQ template can hold one in a Rate/Amount/Quantity
+    column (a checkbox-style data-validation cell, or "TRUE"/"FALSE" typed
+    literally, which Excel itself stores as a boolean cell, not text) -
+    reproduced directly: a Rate cell holding True came back as rate_zar:
+    1.0, a fabricated rand value this module's own docstring explicitly
+    promises never to produce ("we stop, we never guess... never a
+    fabricated line item from a sheet this genuinely can't read")."""
     if raw is None:
         return None
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         return float(raw)
     s = str(raw).replace("\xa0", " ").strip()
     # The whole value wrapped in parens with nothing but a currency marker/
