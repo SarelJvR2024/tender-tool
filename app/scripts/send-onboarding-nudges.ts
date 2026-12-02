@@ -30,7 +30,6 @@ import { firstTenderCandidates, vaultKickstartCandidates, type FirstTenderCompan
 import { trialDay7Candidates, trialExpiredCandidates, trialExpiringCandidates, type TrialSubscriptionRow } from "../lib/trialLifecycle.ts";
 import { nudgeFirstTenderEmail, nudgeVaultKickstartEmail, trialDay7MilestoneEmail, trialExpiredEmail, trialExpiring48hEmail } from "../lib/emailTemplatesTier0.ts";
 import { sendNotification, type NotificationType } from "../lib/notificationEngine.ts";
-import { daysUntil } from "../lib/dates.ts";
 import { VAULT_DOCUMENTS } from "../lib/vaultDocuments.ts";
 import { fetchAllRows } from "../lib/supabasePaging.ts";
 
@@ -223,7 +222,7 @@ export async function companySubscriptions(supabase: SupabaseService): Promise<{
 }
 
 async function runTrialDay7(supabase: SupabaseService, appUrl: string, rows: (TrialSubscriptionRow & { legal_name: string | null })[], packCountByCompany: Map<string, number>): Promise<{ sent: number; candidates: number }> {
-  const candidates = trialDay7Candidates(rows, daysUntil);
+  const candidates = trialDay7Candidates(rows);
   let sent = 0;
   for (const sub of candidates) {
     const recipients = await lifecycleRecipients(supabase, sub.company_id);

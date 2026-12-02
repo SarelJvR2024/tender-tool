@@ -7,7 +7,6 @@
 // function below only ever selects status = 'trialing' rows in the first
 // place - see lib/emailTemplatesTier0.ts's own header comment on why that's
 // enough.
-import { daysUntil } from "./dates.ts";
 
 export type TrialSubscriptionRow = {
   company_id: string;
@@ -22,48 +21,55 @@ export type TrialSubscriptionRow = {
 // can honestly compute).
 export const TRIAL_DAY_7_AT_DAYS_LEFT = 7;
 
-// Standing review, 2026-11-11: this used to be an EXACT match
-// (`daysUntilFn(...) === TRIAL_DAY_7_AT_DAYS_LEFT`) - the one candidate
-// function in this file with no retry safety at all, unlike its own two
-// true siblings below (trialExpiringCandidates/trialExpiredCandidates),
-// both deliberately RANGE-based so a missed run self-heals on the next one.
-// scripts/send-onboarding-nudges.ts's own header comment on `lifecycleRecipients()`
-// (Finding 162, 2026-11-07) already named the worst case in passing - "a
-// company that hits this failure on its one qualifying day never gets a
-// retry, since the very next run no longer matches" - but that pass fixed
-// only the discarded-error logging around it, not this exact-match shape
-// itself; the same risk is just as real from a missed/delayed GitHub
-// Actions cron run (no code bug needed at all - scheduled workflows are
-// documented to occasionally skip or run late under load) as from a read
-// failure. Widened to a range, floored just above
-// trialExpiringCandidates()'s own 48-hour window so the two never compete
-// for the same day. This is safe to widen with NO change to how often the
-// email actually sends: send-onboarding-nudges.ts's own idempotency key for
-// this notification (`trial-day-7-<company_id>-<user_id>`) has no day/
-// threshold component at all, so - exactly like the other two candidate
-// functions - claim_notification()'s own one-time-ever claim (migration
-// 0092) is what prevents a double-send, not this function matching only
-// one day; widening the window only adds the ability to catch up on a
-// later run, it changes no dedupe logic.
-const TRIAL_DAY_7_FLOOR_DAYS_LEFT = 2;
-
-/**
- * daysUntilFn injected, same precedent as lib/briefingReminders.ts/lib/complianceExpiryReminders.ts - lib/dates.ts's own daysUntil() in production, a stub in tests.
- * Generic over T so a caller can pass rows carrying extra fields (e.g. a joined company name) straight through without a cast.
- */
-export function trialDay7Candidates<T extends TrialSubscriptionRow>(subs: T[], daysUntilFn: (dateStr: string | null) => number | null = daysUntil): T[] {
-  return subs.filter((s) => {
-    if (s.status !== "trialing") return false;
-    const left = daysUntilFn(s.trial_ends_at);
-    return left !== null && left <= TRIAL_DAY_7_AT_DAYS_LEFT && left > TRIAL_DAY_7_FLOOR_DAYS_LEFT;
-  });
-}
-
 // Hour-precision, not day-precision, for the other two - same reasoning
 // lib/dispatchTriage.ts's own printSignDeadline()/hoursUntilPrintSignDeadline()
 // give for why a 48-hour threshold needs real hours, not a ceil()'d day
 // count that could fire anywhere from just-over-24h to a full 48h out.
 export const TRIAL_EXPIRING_HOURS_THRESHOLD = 48;
+
+// Standing QA/robustness review, 2026-12-02 (notify rotation, 17th lap):
+// this used to floor its own window with `daysUntilFn(trial_ends_at) > 2`
+// (daysUntilFn = lib/dates.ts's own daysUntil() in production) - a range,
+// not the ORIGINAL exact-match bug (2026-11-11, see git history), so it
+// already had retry safety. But daysUntil() truncates its answer to the
+// SAST CALENDAR DAY (closingDayOf(), built for a tender's own CLOSING
+// DATE, a genuine calendar-day concept where the time-of-day is a cutoff
+// convention, not the identity of the moment) - while trial_ends_at
+// (migration 0078: `trial_ends_at timestamptz`, literally signup-time + 14
+// days) is a precise moment whose time-of-day is whatever time the company
+// happened to sign up, almost never midnight. The old floor assumed
+// daysUntil()'s calendar-day answer of "2" always meant "<=48 real hours
+// left", so trialExpiringCandidates() (below) could safely take over from
+// there - demonstrably false. Confirmed live: a company that signed up at
+// 23:00 SAST (trial_ends_at also 23:00 SAST, 14 days later - nothing
+// unusual, most real signups aren't at midnight), checked once daily at
+// this script's own registered 06:30 SAST cadence
+// (app/lib/workflowRegistry.ts), hits daysUntil()===2 (floor excluded) with
+// a REAL 64.5 hours left - past trialExpiringCandidates()'s own 48-hour
+// window too. Neither function fires that day: a genuine one-day gap in
+// the day-7 -> 48h-expiring handoff, the opposite failure from the one this
+// function's own header comment (now corrected) claimed to have closed -
+// "floored just above trialExpiringCandidates()'s own 48-hour window so the
+// two never compete for the same day" was true about never COMPETING, but
+// not about never leaving a day uncovered. Fixed by switching this function
+// to the SAME real-hour precision as its own two true siblings below,
+// abutting TRIAL_EXPIRING_HOURS_THRESHOLD exactly instead of a calendar-day
+// floor that was never actually aligned with it - now: `now`, not an
+// injected daysUntilFn, since there's no calendar-day truncation left to
+// stub out (same `now: Date` injection shape trialExpiringCandidates/
+// trialExpiredCandidates already use). Widening/narrowing this window still
+// changes no dedupe logic: send-onboarding-nudges.ts's own idempotency key
+// for this notification (`trial-day-7-<company_id>-<user_id>`) has no day/
+// threshold component at all, so claim_notification()'s one-time-ever claim
+// (migration 0092) is what prevents a double-send, not this function's own
+// boundary.
+export function trialDay7Candidates<T extends TrialSubscriptionRow>(subs: T[], now: Date = new Date()): T[] {
+  return subs.filter((s) => {
+    if (s.status !== "trialing" || !s.trial_ends_at) return false;
+    const hoursLeft = (new Date(s.trial_ends_at).getTime() - now.getTime()) / (1000 * 60 * 60);
+    return hoursLeft > TRIAL_EXPIRING_HOURS_THRESHOLD && hoursLeft <= TRIAL_DAY_7_AT_DAYS_LEFT * 24;
+  });
+}
 
 export function trialExpiringCandidates<T extends TrialSubscriptionRow>(subs: T[], now: Date = new Date()): T[] {
   return subs.filter((s) => {
