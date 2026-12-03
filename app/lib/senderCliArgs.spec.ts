@@ -35,6 +35,33 @@ describe("parseSenderCliArgs", () => {
     exitSpy.mockRestore();
     errorSpy.mockRestore();
   });
+
+  // Standing QA/robustness review, 2026-12-03 (notify rotation, 18th lap): a
+  // forgotten --company-id value used to swallow whatever flag name
+  // happened to follow it as its own "value" - a real operator mistake
+  // (two flags typed back to back, the id slipping their mind), not a
+  // contrived one. The swallowed flag name was then a truthy, non-null
+  // string, so the refusal above never fired - companyId "looked" supplied
+  // even though no real id was ever given. Confirmed live before this fix:
+  // ["--company-id", "--test-recipient", "ops@example.test"] produced
+  // companyId: "--test-recipient", dryRun: false, and NO refusal - this
+  // test locks in the fix (treat a token starting with "--" as "no value",
+  // never as this flag's own value).
+  it("treats a forgotten --company-id value (another flag immediately follows) as no value, not as a nonsense id, and still refuses", () => {
+    const exitSpy = vi.spyOn(process, "exit").mockImplementation(() => undefined as never);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const args = parseSenderCliArgs(["--company-id", "--test-recipient", "ops@example.test"]);
+    expect(args.companyId).toBeNull();
+    expect(args.testRecipient).toBe("ops@example.test");
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errorSpy).toHaveBeenCalled();
+    exitSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it("treats a --company-id with nothing after it as no value (not a crash)", () => {
+    expect(parseSenderCliArgs(["--dry-run", "--company-id"])).toEqual({ dryRun: true, companyId: null, testRecipient: null });
+  });
 });
 
 describe("testIdempotencyKey", () => {
