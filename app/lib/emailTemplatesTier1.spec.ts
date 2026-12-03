@@ -42,3 +42,34 @@ describe("corrigendumAlertEmail - briefing cancellation (Finding 446)", () => {
     expect(email.text).toContain("Briefing date: Cancelled or no longer compulsory");
   });
 });
+
+// QA Edge-Case pass: tender_updates.py's classify_document() computes a real
+// "same" direction (closing.py:264 - `direction = ... "same" if new == base ...`)
+// for an addendum that RESTATES the closing date already on file (a common
+// real shape: an addendum changes something else and merely repeats the
+// existing closing date for context, or a later addendum re-confirms a date
+// an earlier addendum already applied). tenderUpdates.ts's own
+// closingDateLine() (the live Tender Workspace card) already reads that real
+// `direction` field and renders "Closing date confirmed as X." for it - but
+// changesForDoc() never propagates `direction` into the TenderChange this
+// email renders, and corrigendumAlertEmail()'s own row-mapping re-derives a
+// direction purely from `previousDate`/`date` with only two branches (later/
+// earlier) - no equality case at all. So previousDate === date (the ONLY
+// signal this function has for a restated/unchanged date) falls through to
+// the "moved earlier" branch: a company would be told a deadline moved
+// earlier when it is byte-for-byte unchanged.
+describe("corrigendumAlertEmail - closing date restated unchanged (no real change)", () => {
+  const base = {
+    reference: "SANRAL/N3/01", tenderTitle: "N3 upgrade", buyerShortName: "SANRAL",
+    companyName: "Acme Civils", appUrl: "https://app.example", tenderId: "t1",
+  };
+
+  it("never claims the closing date 'moved earlier' when previousDate equals date", () => {
+    const email = corrigendumAlertEmail({
+      ...base,
+      changes: [{ kind: "closing_date", date: "2026-12-01", previousDate: "2026-12-01", quote: "closing date remains 1 December 2026" }],
+    });
+    expect(email.text).not.toMatch(/moved earlier/i);
+    expect(email.text).not.toMatch(/moved later/i);
+  });
+});
