@@ -187,9 +187,17 @@ export function corrigendumAlertEmail(opts: {
     }
     if (c.kind === "closing_date" || c.kind === "briefing") {
       const date = c.date as string; // the only other shape this branch can see - cancelled is handled above
-      const direction = c.previousDate && new Date(date) > new Date(c.previousDate) ? "moved later" : c.previousDate ? "moved earlier" : "now set";
+      // An addendum restating the SAME date already on file (tender_updates.py's
+      // classify_document() computes exactly this as `direction: "same"` -
+      // e.g. an addendum that changes something else and merely repeats the
+      // existing closing date for context) must never be rendered as "moved
+      // earlier" - previousDate === date was the one case this comparison
+      // used to miss (not later, so it fell through to "earlier" by default).
+      const sameDate = !!c.previousDate && c.previousDate === date;
+      const direction = !c.previousDate ? "now set" : sameDate ? "confirmed, unchanged" : new Date(date) > new Date(c.previousDate) ? "moved later" : "moved earlier";
       const label = c.kind === "closing_date" ? "Closing date" : "Briefing date";
-      return { label, value: `${escapeHtml(formatDate(date) ?? date)} (${direction}${c.previousDate ? `, was ${escapeHtml(formatDate(c.previousDate) ?? c.previousDate)}` : ""})`, emphasis: "warning" as const };
+      const wasSuffix = c.previousDate && !sameDate ? `, was ${escapeHtml(formatDate(c.previousDate) ?? c.previousDate)}` : "";
+      return { label, value: `${escapeHtml(formatDate(date) ?? date)} (${direction}${wasSuffix})`, emphasis: "warning" as const };
     }
     return { label: c.label, value: escapeHtml(c.quote.slice(0, 160)) };
   });
