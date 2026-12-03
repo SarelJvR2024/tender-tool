@@ -31,9 +31,26 @@ export type SenderCliArgs = {
 
 /** --test-recipient without --company-id would redirect the SEND address but still touch every real company with a real candidate right now - not the one-company-only test Sarel asked for. Exits the process rather than returning a half-safe config. */
 export function parseSenderCliArgs(argv: string[]): SenderCliArgs {
+  // Standing QA/robustness review, 2026-12-03 (notify rotation, 18th lap):
+  // this used to take whatever token sat right after the flag name as its
+  // value, with no check that the token was actually a value rather than
+  // the NEXT flag's own name. An operator who forgets --company-id's own
+  // value - a real, plausible typing mistake (two flags typed back to
+  // back, the id slipping the operator's mind) - got a nonsense companyId
+  // ("--test-recipient", "--dry-run", whatever flag happened to follow),
+  // not a clear error. Confirmed live: `--company-id --test-recipient
+  // ops@example.test` produced companyId: "--test-recipient" (truthy, so
+  // this function's own safety check below never fires) instead of
+  // refusing - the exact "redirect the send but still run broadly" failure
+  // mode this check exists to catch, reached by a parsing gap rather than
+  // the documented one. Fixed by treating a token that itself starts with
+  // "--" as "no value given", never as this flag's own value - no real
+  // company id, email or --dry-run ever legitimately starts with "--".
   const flagValue = (name: string): string | null => {
     const i = argv.indexOf(name);
-    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
+    if (i < 0 || i + 1 >= argv.length) return null;
+    const next = argv[i + 1];
+    return next.startsWith("--") ? null : next;
   };
   const args = {
     dryRun: argv.includes("--dry-run"),
