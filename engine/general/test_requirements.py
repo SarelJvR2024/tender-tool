@@ -569,6 +569,79 @@ def check_cidb_grade_phrasing_is_detected_not_just_grading():
                   cidb["grading"] in ("6CE", "9CE"), cidb["grading"])
 
 
+# A real South African tender checklist shape: SBD 2 named by form number
+# only, with no accompanying "tax compliance status"/"TCS PIN"/"tax
+# clearance certificate" phrase anywhere else in the text - so RETURNABLES'
+# own "tax_compliance" regex never matches, even though SBD 2 IS "attach"
+# status.
+SBD2_BY_NUMBER_ONLY = """
+SCM CHECKLIST
+The following standard forms must be completed and submitted:
+SBD 1 - Invitation to bid
+SBD 2
+SBD 4 - Declaration of interest
+SBD 6.1 - Preference points claim form
+SBD 8 - Declaration of bidder's past SCM practices
+SBD 9 - Certificate of independent bid determination
+"""
+
+# Same SBD 2 mention, but the text ALSO separately names the underlying fact
+# in free text - find_returnables() already detects this one on its own.
+SBD2_WITH_TAX_COMPLIANCE_PHRASE = SBD2_BY_NUMBER_ONLY + "\nBidders must submit proof of tax compliance status (TCS PIN).\n"
+
+# No SBD 2 anywhere - the synthetic returnable must never appear for a
+# tender that never names the attach-status form at all.
+NO_SBD2_AT_ALL = """
+SBD 1 - Invitation to bid
+SBD 4 - Declaration of interest
+"""
+
+
+def _manifest_for(text):
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "bundle.txt")
+        with open(path, "w") as f:
+            f.write(text)
+        return req.extract_requirements([path], work_dir=tempfile.mkdtemp(prefix="tt_req_test_"))
+
+
+def check_attach_form_always_gets_its_returnable():
+    print("QA Edge-Case pass (non-SANRAL pack rotation): SBD 2 ('attach' status) must always carry "
+          "a 'tax_compliance' returnable, even when the document never separately names the fact in "
+          "free text - otherwise build_general_pack.py's own vault lookup/attachment (which only ever "
+          "runs for a real returnable) silently never happens, with no row at all on the real pack's "
+          "own checklist.")
+    m1 = _manifest_for(SBD2_BY_NUMBER_ONLY)
+    sbd2 = next((f for f in m1["forms"] if f["code"] == "2"), None)
+    check("SBD 2 is detected at all (by form number alone)", sbd2 is not None, m1["forms"])
+    check("SBD 2's own status is 'attach' (the capability this fix is about)",
+          sbd2 and sbd2["status"] == "attach", sbd2)
+    check("a 'tax_compliance' returnable now exists even with no separate text match",
+          any(r["key"] == "tax_compliance" for r in m1["returnables"]), m1["returnables"])
+    synth = next((r for r in m1["returnables"] if r["key"] == "tax_compliance"), None)
+    check("the synthesized returnable's own vault lookup key is intact ('key' is exactly 'tax_compliance', "
+          "matching build_general_pack.VAULT_FILE_FOR's own key)", synth and synth["key"] == "tax_compliance", synth)
+    check("the synthesized returnable is 'required', not merely 'mentioned' (SBD 2 is never optional)",
+          synth and synth["strength"] == "required", synth)
+    check("document/quote are real, non-null strings (downstream types them as required; "
+          "general-workspace.tsx's own RequirementRow renders `quote` with no falsy guard)",
+          synth and isinstance(synth["document"], str) and isinstance(synth["quote"], str), synth)
+    check("confidence is a plain number, scored below every real score_confidence() bucket (58 is the "
+          "lowest real one, 'weak_context') - this entry has no text match behind it at all",
+          synth and isinstance(synth["confidence"], int) and synth["confidence"] < 58, synth)
+
+    m2 = _manifest_for(SBD2_WITH_TAX_COMPLIANCE_PHRASE)
+    tax_entries = [r for r in m2["returnables"] if r["key"] == "tax_compliance"]
+    check("when the phrase IS also separately found, there is still only ONE tax_compliance returnable "
+          "(no duplicate from this fix)", len(tax_entries) == 1, tax_entries)
+    check("and it's the REAL one (carries a real document/quote), not the synthetic fallback",
+          tax_entries and tax_entries[0].get("document") is not None, tax_entries)
+
+    m3 = _manifest_for(NO_SBD2_AT_ALL)
+    check("a tender that never names SBD 2 at all gets no synthetic returnable either",
+          not any(r["key"] == "tax_compliance" for r in m3["returnables"]), m3["returnables"])
+
+
 def main():
     print("Finding 29: MBD/SBD suite decided by majority of real mentions, not mere presence")
     check("10 real MBD mentions + 1 stray SBD reference -> MBD (the bug itself: this used to come back SBD)",
@@ -592,6 +665,7 @@ def main():
     check_zip_decompression_bomb_is_capped()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
+    check_attach_form_always_gets_its_returnable()
 
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)

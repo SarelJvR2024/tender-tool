@@ -1475,6 +1475,51 @@ def extract_requirements(paths, work_dir=None, source_label=None, keep_text=Fals
     cidb_confidence = score_confidence("anchored_regex", 1) if cidb_m else (None, None)
     briefing_confidence = score_confidence("anchored_regex", 1) if brief_m else (None, None)
     returnables = find_returnables(usable_docs, ocr_mean)
+    # QA Edge-Case pass (non-SANRAL pack rotation): an "attach"-status form
+    # (today: only code "2", SBD 2 "Tax clearance / tax compliance status")
+    # is marked "satisfied from the vault" by BOTH submission_plan.py's own
+    # _form_step() (status "ready") AND build_general_pack.py's own form
+    # loop ("from the vault", no by-hand path) - but neither of those ever
+    # actually attaches, or even checks for, the real vault document. That
+    # attachment is performed ENTIRELY by the separate "tax_compliance"
+    # RETURNABLE above (section 4 of build_general_pack.py, the only code
+    # path that resolves VAULT_FILE_FOR["tax_compliance"] and either attaches
+    # the file or records it "not included" on the pack's own checklist) -
+    # and that returnable is detected independently, by a DIFFERENT free-text
+    # regex (`tax compliance status`/`TCS PIN`/`tax clearance certificate`),
+    # not by the form-code mention that drives the "attach" status itself.
+    # Confirmed live: a crafted manifest with form "2" (attach) and no
+    # separately-detected "tax_compliance" returnable - entirely plausible
+    # for a tender whose own checklist just lists "SBD 2" by form number,
+    # common real South African tender-notice phrasing - produced a real
+    # generated pack whose own checklist/contents page has NO row at all for
+    # Tax Compliance, not even a "not included" one, regardless of whether
+    # the company's own vault document is on file. Ensuring the returnable
+    # always exists whenever the form does closes the gap at its one real
+    # source (requirements.py's own manifest), so every downstream consumer
+    # (submission_plan.py, build_general_pack.py) gets the real signal
+    # without each needing its own separate vault check.
+    if any(f["status"] == "attach" for f in forms) and not any(r["key"] == "tax_compliance" for r in returnables):
+        # document/quote/confidence are typed as required, non-null fields
+        # downstream (app/lib/generalTender.ts's own ManifestReturnable) and
+        # at least one real consumer (general-workspace.tsx's own
+        # RequirementRow) renders `quote` unconditionally, with no falsy
+        # guard (unlike the `detail` line right above it) - an empty/None
+        # quote there would render bare, empty curly-quotes. A short, honest
+        # explanatory string (not a literal document excerpt, since there
+        # isn't one to quote) avoids that with no loss of accuracy.
+        # confidence is a 0-100 score elsewhere (score_confidence()'s own
+        # CONFIDENCE_BASE, lowest real bucket "weak_context" = 58) - this
+        # entry is weaker than any of those (no text match at all, purely
+        # inferred from the form's own detection), so it's scored below all
+        # of them rather than reusing score_confidence() for a "kind" that
+        # doesn't fit any of its real buckets.
+        returnables.append({
+            "key": "tax_compliance", "label": "Tax compliance status (SARS TCS PIN)", "vault": "tax",
+            "conditional": None, "strength": "required", "mentions": 0,
+            "document": "(inferred from SBD 2)", "quote": "SBD 2 named in this tender - no separate quote to show.",
+            "confidence": 40, "confidence_reason": "inferred from SBD 2 being named, not a separate text match",
+        })
     roles = find_roles(usable_docs, ocr_mean, buyer=buyer)
     person_registrations = find_person_registrations(usable_docs, ocr_mean)
     # EXPERIMENTAL OCR: anything read out of OCR'd text says so, so the UI
