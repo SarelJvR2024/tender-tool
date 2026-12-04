@@ -76,14 +76,25 @@ type PersonExpiryRow = {
 // window just finds it already claimed and no-ops. Same bug class and same
 // fix shape as clarificationThresholdFor() (Finding 401) and
 // trialDay7Candidates() (Finding 387).
+//
+// Finding 535 (standing QA/robustness review, notify rotation, 2026-12-04):
+// the 7-day bucket itself still had a floor (`daysLeft > 0`), so this
+// catch-up widening stopped exactly at the one moment the fact it's
+// protecting stops being probable and becomes certain - a document that is
+// ALREADY EXPIRED (daysLeft 0 or negative) never matched any bucket at all,
+// so a cron outage (or a date entered already-past, via onboarding/import/
+// correction) spanning the entire 1-7 day window meant PERMANENT silence on
+// a bid-disqualifying fact, not just a missed day later caught up. The same
+// one-time-ever claim that makes widening the other buckets safe applies
+// here too - there is no lower bound left to protect, so the last bucket
+// has none.
 const COMPLIANCE_DIGEST_30_DAY_FLOOR = 14;
 const COMPLIANCE_DIGEST_14_DAY_FLOOR = 7;
-const COMPLIANCE_DIGEST_7_DAY_FLOOR = 0;
 
 export function thresholdFor(daysLeft: number): ComplianceDigestThreshold | null {
   if (daysLeft <= 30 && daysLeft > COMPLIANCE_DIGEST_30_DAY_FLOOR) return 30;
   if (daysLeft <= 14 && daysLeft > COMPLIANCE_DIGEST_14_DAY_FLOOR) return 14;
-  if (daysLeft <= 7 && daysLeft > COMPLIANCE_DIGEST_7_DAY_FLOOR) return 7;
+  if (daysLeft <= 7) return 7;
   return null;
 }
 

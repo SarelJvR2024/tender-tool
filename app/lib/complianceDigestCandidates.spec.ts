@@ -78,10 +78,34 @@ describe("thresholdFor", () => {
     expect(thresholdFor(1)).toBe(7);
   });
 
-  it("never matches outside any window", () => {
+  it("never matches above the 30-day window", () => {
     expect(thresholdFor(31)).toBeNull();
-    expect(thresholdFor(0)).toBeNull();
-    expect(thresholdFor(-1)).toBeNull();
+  });
+
+  // Finding 535 (standing QA/robustness review, notify rotation, 2026-12-04):
+  // the 7-day bucket used to floor at `daysLeft > 0`, so a document that is
+  // ALREADY EXPIRED (daysLeft 0 or negative) never matched any threshold at
+  // all - the one case this file's own header calls "can disqualify an
+  // active bid outright" went completely silent, permanently, the moment it
+  // became certain rather than merely probable. This isn't a cosmetic gap:
+  // emailTemplatesTier2.ts's own ComplianceItem type is explicitly typed
+  // `daysLeft: number; // negative = already expired` and
+  // complianceDigestEmail() already renders a dedicated "urgent" tone, an
+  // "Expired N days ago" detail line and an "item(s) expired" subject
+  // prefix for exactly this case - a renderer built for a candidate that
+  // thresholdFor()'s own floor made unreachable in production. Same bug
+  // class and same fix shape as the 30/14/7 catch-up fix just above
+  // (Finding 476): the one-time-ever claim_notification() claim (keyed on
+  // company+item+threshold, no day component) already makes it safe to
+  // widen a bucket's range without risking a duplicate send, so dropping
+  // the lower bound entirely on the last bucket is the minimal fix - every
+  // day at or below the 7-day threshold, however far in the past, now
+  // claims the SAME one-shot "7" threshold exactly once.
+  it("still matches the 7-day threshold once a document has already expired", () => {
+    expect(thresholdFor(0)).toBe(7);
+    expect(thresholdFor(-1)).toBe(7);
+    expect(thresholdFor(-10)).toBe(7);
+    expect(thresholdFor(-400)).toBe(7);
   });
 });
 
@@ -95,6 +119,25 @@ describe("complianceDigestCandidatesForCompany", () => {
     expect(candidates).toHaveLength(1);
     expect(candidates[0].itemKey).toBe("company:sars_tcs_pin_expiry");
     expect(candidates[0].threshold).toBe(14);
+    expect(candidates[0].item.riskNote).toBe(SARS_PIN_RISK_NOTE);
+  });
+
+  // Finding 535: a company whose SARS TCS PIN has ALREADY LAPSED - e.g.
+  // the cron never ran a successful compliance digest at all during the
+  // real 1-7 day window (an outage, or the expiry date was only entered
+  // into the system, via onboarding/import/correction, after it had
+  // already passed) - must still get the one-shot "7" threshold reminder,
+  // not permanent silence on the exact fact the brief calls bid-disqualifying.
+  it("still fires the 7-day threshold for a company field that has already expired", async () => {
+    const supabase = stubSupabase({
+      company: { id: "co1", legal_name: "Acme", sars_tcs_pin_expiry: daysFromNow(-10), coid_letter_of_good_standing_expiry: null, cidb_expiry: null, pi_insurance_expiry: null, iso_9001_expiry: null, bank_confirmation_letter_valid_until: null, bee_proof_expiry: null },
+      held: [], types: [], people: [],
+    });
+    const candidates = await complianceDigestCandidatesForCompany(supabase, "co1");
+    expect(candidates).toHaveLength(1);
+    expect(candidates[0].itemKey).toBe("company:sars_tcs_pin_expiry");
+    expect(candidates[0].threshold).toBe(7);
+    expect(candidates[0].item.daysLeft).toBe(-10);
     expect(candidates[0].item.riskNote).toBe(SARS_PIN_RISK_NOTE);
   });
 
