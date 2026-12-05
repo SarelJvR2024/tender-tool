@@ -780,6 +780,35 @@ def test_sa_id_redaction_line_break():
     check(redacted2 == unrelated and ids2 == [], "unrelated digits split by a line break are never fused into a false ID")
 
 
+def test_sa_id_redaction_wide_separator():
+    """Finding 537 (2026-12-05, CV/intake rotation): the 2026-10-21 line-break
+    fix above only ever widened each separator to ONE optional
+    whitespace/hyphen character. A narrow table cell in a grid-lined form
+    (this module's own docstring names SANRAL's Form B1.1/B2.1 as a real CV
+    upload) can wrap a cell's content across a genuinely BLANK line, not
+    just a single line break, and a human-typed ID is sometimes written
+    with spaces around the hyphen. Confirmed live: both shapes left a real,
+    Luhn-valid SA ID completely unredacted under the one-character
+    tolerance - the identical failure the 2026-10-21 fix already fixed for
+    a single line break, one separator character wider."""
+    print("7b. SA ID redaction survives a blank-line wrap or a spaced hyphen between digit groups")
+    double_nl = f"ID Number: {SYNTH_ID[:6]}\n\n{SYNTH_ID[6:10]}\n\n{SYNTH_ID[10:]}\nName: Jane Doe"
+    redacted, ids = x.find_and_redact_sa_ids(double_nl)
+    check(ids == [SYNTH_ID] and SYNTH_ID not in redacted.replace("\n", ""),
+          "an ID split across a blank line (double line break) is still found and redacted, not leaked")
+    space_hyphen = f"ID: {SYNTH_ID[:6]} - {SYNTH_ID[6:10]} - {SYNTH_ID[10:]}"
+    redacted2, ids2 = x.find_and_redact_sa_ids(space_hyphen)
+    check(ids2 == [SYNTH_ID] and SYNTH_ID not in redacted2.replace(" ", "").replace("-", ""),
+          "an ID human-typed with spaces around each hyphen is still found and redacted, not leaked")
+    # Mirror case: two genuinely UNRELATED digit runs separated by the same
+    # wider gap must still not be fused into a fake ID - proves the wider
+    # tolerance isn't over-broad.
+    unrelated = "Phone: 011555\n\n1234 ext 99"
+    redacted3, ids3 = x.find_and_redact_sa_ids(unrelated)
+    check(redacted3 == unrelated and ids3 == [],
+          "unrelated digits split by a blank line are never fused into a false ID")
+
+
 def test_email_verification_survives_line_wrap():
     """Finding (2026-10-31): validate_proposal()'s email check compared the
     raw value against the raw CV text with a literal substring match - no
@@ -853,6 +882,7 @@ def main():
         test_safe_update_alert_carries_company_id()
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
+        test_sa_id_redaction_wide_separator()
         test_email_verification_survives_line_wrap()
         test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
     finally:

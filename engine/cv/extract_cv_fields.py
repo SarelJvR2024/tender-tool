@@ -362,7 +362,23 @@ def assess_text_quality(text, pages=None):
 # unredacted - neither half is 13 digits on its own, so the whole-number
 # regex never matched at all, and the full ID reached the Anthropic API
 # verbatim, split only by a newline a reader skips straight past.
-SA_ID_RE = re.compile(r"(?<!\d)(\d{6})[\s-]?(\d{4})[\s-]?(\d{3})(?!\d)")
+#
+# QA pass, 2026-12-05 (Finding 537): that 2026-10-21 fix only ever widened
+# each separator to ONE optional whitespace/hyphen character ([\s-]?) - but
+# a narrow table cell in a grid-lined form (the exact SANRAL Form B1.1/B2.1
+# document type this module's own docstring names as a real CV upload) can
+# wrap a cell's content across a genuinely BLANK line, not just a single
+# line break, and a human-typed ID is sometimes written with spaces around
+# the hyphen ("800101 - 5009 - 087"). Confirmed live: a double-newline split
+# ("800101\n\n5009\n\n087") and a "space-hyphen-space" split both still
+# matched nowhere at all under the single-character tolerance, so a real,
+# Luhn-valid SA ID reached the Anthropic API completely unredacted in both
+# shapes - the identical failure the 2026-10-21 fix already fixed for a
+# single line break, one separator character wider. Widened to up to 3
+# separator characters (covers a blank-line wrap and a spaced hyphen) while
+# staying bounded - unlike an unbounded [\s-]*, this can't fuse two
+# genuinely unrelated digit runs separated by a long run of blank lines.
+SA_ID_RE = re.compile(r"(?<!\d)(\d{6})[\s-]{0,3}(\d{4})[\s-]{0,3}(\d{3})(?!\d)")
 
 
 def _luhn_ok(digits):
