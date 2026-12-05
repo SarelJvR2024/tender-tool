@@ -265,7 +265,24 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
     closing_time = tender.get("closing_time")
     nra_ref = tender.get("nra_reference")
     description = tender.get("description")
-    slug = re.sub(r"[^A-Za-z0-9.]+", "-", contract_no).strip("-") or "tender"
+    # Finding 536 (standing QA/robustness review, SANRAL pack rotation,
+    # 2026-12-05): contract_no is never bounded - for a manually-loaded
+    # tender it is load_manual_tender()'s own `p_reference text` RPC
+    # argument (migration 0024), checked for length nowhere at the database
+    # level (the real browser form's maxLength={100} is a client-side hint
+    # a direct RPC call doesn't go through). slug is then used verbatim in
+    # every real output filename this function writes (the filled Technical
+    # workbook, Financial workbook/PDF, Form C2.4 PDF, the final Submission
+    # Pack PDF) - an unbounded contract_no crashed the real pack build with
+    # an OS-level OSError ("File name too long"), confirmed live. Same bug
+    # class, and the same fix (truncate well under the filesystem's own
+    # limit), already applied for the identical "unbounded free text ->
+    # verbatim filename" pattern in engine/cv/generate_cv.py's own
+    # _safe_name() - just never swept to this file's own, independently
+    # written slug computation. 80 leaves comfortable room for every real
+    # suffix this file appends (the longest, "_Envelope2_Financial_
+    # Submission.pdf", is 36 bytes) well under a 255-byte filename limit.
+    slug = (re.sub(r"[^A-Za-z0-9.]+", "-", contract_no).strip("-") or "tender")[:80]
     contract_label = contract_no
 
     # 1b. Form B7 (Targeted Enterprise subcontracting): does it apply to this

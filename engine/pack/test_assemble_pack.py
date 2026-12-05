@@ -181,11 +181,59 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+# Finding 536 (standing QA/robustness review, SANRAL pack rotation, 2026-12-05):
+# build_submission_pack()'s own slug - derived from tender["contract_no"] with
+# no length cap at all (`re.sub(r"[^A-Za-z0-9.]+", "-", contract_no).strip("-")`)
+# - is used verbatim to build every real output filename this function writes
+# (the filled Technical workbook, the Financial workbook/PDF, the Form C2.4
+# PDF, the final Submission Pack PDF). contract_no is NOT bounded: for a
+# manually-loaded tender, it comes straight from load_manual_tender()'s own
+# `p_reference text` RPC argument (migration 0024) with no length check at
+# the database level at all - only the real browser form
+# (app/app/tenders/new/manual-tender-form.tsx) caps it client-side
+# (maxLength={100}), which is no guard at all against a direct RPC call (any
+# signed-in company member can call load_manual_tender() with an arbitrary-
+# length p_reference, bypassing that client-side maxLength entirely - the
+# same client/server validation gap this codebase has already found and
+# fixed for other fields, e.g. Finding 505's "no format check at all").
+# Exactly the same bug class, and the same real consequence, Finding 2026-
+# 11-09 already found and fixed for engine/cv/generate_cv.py's own
+# `_safe_name()` (an unbounded people.name crashing CV generation with
+# `OSError: [Errno 36] File name too long`) - just never swept to this
+# file's own, independently-written slug computation.
+def test_build_submission_pack_very_long_contract_no_does_not_crash_the_filesystem():
+    print("build_submission_pack(): a pathologically long contract_no (e.g. a manually-loaded "
+          "tender's own free-text reference, uncapped at the database/RPC level) must not crash "
+          "the real pack build with an OS-level 'File name too long' error")
+    import harness_pack
+    slug = "R.334-030-2025.1F"
+    profile_path = os.path.join(HERE, "..", "..", "config", "test_companies", "complete_co.json")
+    profile = json.load(open(profile_path))
+    template = os.path.join(harness_pack.SAMPLES, f"{slug}_ran.xlsm")
+    with tempfile.TemporaryDirectory() as out_dir:
+        pack_path, _ = harness_pack.auto_confirm(template, profile_path, os.path.join(out_dir, "data_pack"))
+        tender = harness_pack.tender_facts(slug)
+        # A real, reachable shape: a manually-typed reference with no length
+        # cap, not a contrived binary/control-character string.
+        tender["contract_no"] = "R." + ("9" * 5000) + "-2025/1F"
+        try:
+            pdf, manifest = ap.build_submission_pack(
+                profile=profile, pack_yaml=pack_path, technical_tpl=template,
+                forms_dir=os.path.join(harness_pack.FORMS, slug), tender=tender,
+                work_dir=os.path.join(out_dir, "pack"))
+            check("the real pack build completes instead of crashing on an OS-level filename error",
+                  os.path.exists(pdf), pdf)
+        except OSError as e:
+            check("the real pack build completes instead of crashing on an OS-level filename error",
+                  False, f"{type(e).__name__}: {e}")
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_build_submission_pack_very_long_contract_no_does_not_crash_the_filesystem()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
