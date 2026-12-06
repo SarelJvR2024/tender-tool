@@ -820,7 +820,34 @@ def main():
         seen, seen_loaded = watch_deadlines.load_seen_db(client, DIGEST_CONSUMER)
         readiness_seen, readiness_loaded = load_readiness_seen_db(client)
         owners = {}
-        document_expiry = document_expiry_signals(url, key, seen, today, args.doc_lead_days)
+        # Finding (standing QA/robustness review, 2026-12-06, compliance/
+        # reminders rotation): document_expiry_signals() combines 8 separate
+        # Supabase-reading functions across watch_deadlines.py and
+        # registration_reminders.py (company documents, person credentials,
+        # the shared registrations catalog, property documents, and all 4 of
+        # their "lapses before a tender's closing date" siblings) - by far
+        # the largest and most network-call-heavy section of this live run,
+        # and the only one of the sections built in this function with NO
+        # isolation at all. Every sibling built right after it already
+        # follows the identical, explicitly-stated rule this one violated:
+        # tender_updates and reassessed (both just below) are each wrapped
+        # in their own try/except with "a failure here must not cost anyone
+        # the rest of their digest," and the per-roster-entry loop further
+        # down carries the same reasoning per person. A single malformed row
+        # or transient Supabase failure anywhere inside those 8 functions
+        # used to raise straight out of main(), uncaught here, all the way to
+        # the __main__ guard - which records a CRITICAL alert and re-raises,
+        # failing the ENTIRE scheduled run for EVERY company, not just losing
+        # this one section's own items (confirmed: nothing after this line -
+        # listing_changes, the whole roster loop - would even run). Isolated
+        # the identical way its own neighbours already are.
+        try:
+            document_expiry = document_expiry_signals(url, key, seen, today, args.doc_lead_days)
+        except Exception as e:
+            print(f"WARNING: document/registration expiry signals could not be read ({e}) - digest goes out without them.")
+            system_alerts.record("digest", f"The daily digest could not read document/registration expiry signals: "
+                                 f"{type(e).__name__}: {e}", "error", exc=e)
+            document_expiry = []
         tender_tasks = watch_deadlines.find_due_tasks(url, key, seen, today, args.task_lead_days)
         readiness_changes = find_readiness_changes(url, key, readiness_seen, today, owners)
         # Updates the tender-update watch already alerted on, not yet in a

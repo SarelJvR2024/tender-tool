@@ -27,6 +27,7 @@ exists, System-Status gap 9).
     python3 engine/notify/test_digest_live.py
 """
 import contextlib
+import copy
 import datetime
 import io
 import json
@@ -486,9 +487,116 @@ def test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_clo
     check(items2 == [], f"a second run the same day reports nothing new (already seen), got {items2}")
 
 
+def test_live_mode_survives_a_document_expiry_signals_failure():
+    """Finding (standing QA/robustness review, 2026-12-06, compliance/
+    reminders rotation): document_expiry_signals() combines 8 separate
+    Supabase-reading functions (watch_deadlines.py's own 4, plus
+    registration_reminders.py's 4), by far the largest and most network-
+    call-heavy section of main()'s live mode - and, before this fix, the
+    only one with no isolation at all. A single transient failure anywhere
+    inside it used to raise straight out of main(), uncaught, failing the
+    ENTIRE scheduled run for EVERY company - not just losing document
+    expiry items, but everything computed after it too (listing_changes,
+    the whole per-person roster loop). Confirmed real by making one of the
+    8 real sub-functions (registration_reminders.find_due_registrations)
+    raise, same as a transient Supabase/network blip would, and running
+    the real, unmodified main()."""
+    print("\nlive mode: a document_expiry_signals() failure does not cost the rest of the run its digests")
+    # A fully independent copy of every fixture this needs - deliberately
+    # NEVER touches the module-level ROWS/pgrest.ROWS dicts main() (below,
+    # same process) reads and writes real seen-store upserts into. Sharing
+    # either would leak this run's own seen-store writes into main()'s own
+    # later assertions (which expect a pristine, freshly-reset fixture each
+    # time it's invoked) - confirmed by reproducing exactly that leakage
+    # first, before isolating this test properly.
+    my_rows = copy.deepcopy(ROWS)
+    my_pgrest_rows = copy.deepcopy(ROWS)
+
+    class IsolatedMemClient:
+        def select(self, table, filters=None, order=None, tie_breaker=None):
+            rows = [dict(r) for r in my_rows.get(table, [])]
+            for k, v in (filters or {}).items():
+                rows = [r for r in rows if r.get(k) == v]
+            return rows
+
+        def upsert(self, table, rows, on_conflict):
+            keys = on_conflict.split(",")
+            store = my_rows.setdefault(table, [])
+            for row in rows:
+                hit = next((r for r in store if all(r.get(k) == row.get(k) for k in keys)), None)
+                if hit:
+                    hit.update(row)
+                else:
+                    store.append(dict(row))
+            return rows
+
+        def rpc(self, fn, args=None):
+            assert fn == "company_member_labels", fn
+            return [dict(r) for r in my_rows.get("_member_labels", [])]
+
+    real_supabase_request = watch_deadlines.supabase_request
+    real_rest_client = company_profiles.RestClient
+    real_fetch_releases = daily_digest.fetch_releases
+    real_find_due_registrations = watch_deadlines.registration_reminders.find_due_registrations
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated transient Supabase failure reading held_registrations")
+
+    def isolated_fake_request(url, key, path):
+        saved = dict(pgrest.ROWS)
+        pgrest.ROWS.clear()
+        pgrest.ROWS.update(my_pgrest_rows)
+        try:
+            return pgrest.fake_request(url, key, path)
+        finally:
+            my_pgrest_rows.clear()
+            my_pgrest_rows.update(pgrest.ROWS)
+            pgrest.ROWS.clear()
+            pgrest.ROWS.update(saved)
+
+    watch_deadlines.supabase_request = isolated_fake_request
+    company_profiles.RestClient = lambda url, key: IsolatedMemClient()
+    daily_digest.fetch_releases = lambda days=14, sources="all", with_documents=True: ([], None)
+    watch_deadlines.registration_reminders.find_due_registrations = boom
+
+    tmp = tempfile.mkdtemp()
+    out_path = os.path.join(tmp, "digest.json")
+    sys.argv = ["daily_digest.py", "--mode", "live", "--out", out_path]
+    os.environ["NEXT_PUBLIC_SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "http://fake", "fake-key"
+
+    try:
+        try:
+            daily_digest.main()
+            crashed = False
+        except Exception:
+            crashed = True
+        check(not crashed,
+              "the real transient failure above does not raise out of main() uncaught, failing the whole run")
+        check(os.path.exists(out_path), "a digest file is still written despite the failure")
+        if os.path.exists(out_path):
+            digests = {d["person"]["name"]: d for d in json.load(open(out_path))}
+            # Only full_cycle roles get the full list (a viewer gets a bare
+            # {"count": ...} summary, a validator gets no document_expiry
+            # key at all - same per-role shaping every other section here
+            # already has, unrelated to this fix).
+            full_cycle = [d for d in digests.values() if d["person"]["tender_role"] == "full_cycle"]
+            check(bool(full_cycle) and all(d["document_expiry"] == [] for d in full_cycle),
+                  f"every full_cycle person's document_expiry is empty (isolated), not a stale/partial result "
+                  f"({[(d['person']['name'], d.get('document_expiry')) for d in full_cycle]})")
+            g = digests.get("thandi@guarding.example")
+            check(g is not None and g["tender_tasks"] and g["tender_tasks"][0]["description"] == "Site visit",
+                  f"a completely unrelated section (tender_tasks) still built correctly for the rest of the run ({g})")
+    finally:
+        watch_deadlines.supabase_request = real_supabase_request
+        company_profiles.RestClient = real_rest_client
+        daily_digest.fetch_releases = real_fetch_releases
+        watch_deadlines.registration_reminders.find_due_registrations = real_find_due_registrations
+
+
 if __name__ == "__main__":
     test_submission_due_signals_survives_a_non_string_closing_date()
     test_submission_due_signals_uses_sast_calendar_day_not_a_naive_utc_slice()
     test_orphaned_field_provenance_owner_not_silently_dropped()
     test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_closing()
+    test_live_mode_survives_a_document_expiry_signals_failure()
     main()
