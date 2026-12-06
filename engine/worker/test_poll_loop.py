@@ -449,6 +449,74 @@ def test_a_bridge_that_writes_invalid_utf8_does_not_crash_the_whole_cycle():
           "character, not a crash - and the OTHER bridge in the same cycle still runs")
 
 
+def test_a_bridge_whose_communicate_raises_something_unanticipated_does_not_crash_the_whole_cycle():
+    # QA pass, 2026-12-06 (worker/job-queue rotation): this method's own
+    # per-bridge isolation has already needed THREE separate follow-up
+    # fixes for three different exception types escaping p.communicate() -
+    # subprocess.TimeoutExpired (handled from the start), OSError from
+    # Popen() itself (2026-11-03), and UnicodeDecodeError from decoding a
+    # bridge's own stdout/stderr (2026-11-08) - each found independently,
+    # each the identical consequence: the exception raises straight out of
+    # run_once(), uncaught, aborting the WHOLE cycle (every bridge
+    # scheduled after the failing one is skipped too), with no
+    # system_alerts.record() for it either, since the broken.append()/
+    # alert pattern only wraps the specific branches already named above.
+    # Rather than wait for a FOURTH specific exception type to be found one
+    # QA pass at a time, this proves the gap still exists for ANY other
+    # exception communicate() might raise (simulated here as a generic
+    # OSError a real environment could plausibly produce - a closed pipe,
+    # a transient fork/IO failure unrelated to the timeout or decode paths
+    # already guarded) and is fixed with one general safety net instead of
+    # a fourth narrow one.
+    alerts = []
+    original_record = run_bridges.system_alerts.record
+    run_bridges.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    original_popen = run_bridges.subprocess.Popen
+    calls = []
+
+    def flaky_popen(*a, **kw):
+        calls.append(a)
+        p = original_popen(*a, **kw)
+        if len(calls) == 1:
+            real_communicate = p.communicate
+
+            def bad_communicate(*a2, **kw2):
+                real_communicate(*a2, **kw2)  # drain the real (harmless) process so it isn't left a zombie
+                raise OSError("simulated communicate() failure (not a timeout, not a decode error)")
+            p.communicate = bad_communicate
+        return p
+    run_bridges.subprocess.Popen = flaky_popen
+
+    tmp = tempfile.mkdtemp(prefix="bridge_communicate_fail_")
+    flaky_script = os.path.join(tmp, "flaky_bridge.py")
+    ok_script = os.path.join(tmp, "ok_bridge.py")
+    for path in (flaky_script, ok_script):
+        with open(path, "w") as f:
+            f.write("print('bridge ran fine')\n")
+    runner = run_bridges.BridgeRunner([("flaky", flaky_script), ("ok", ok_script)])
+    try:
+        try:
+            runner.run_once()
+            raise AssertionError("a bridge whose communicate() raises something unanticipated must still be "
+                                 "reported as broken, not silently crash this method")
+        except RuntimeError as e:
+            assert "flaky" in str(e), str(e)
+    finally:
+        run_bridges.subprocess.Popen = original_popen
+        run_bridges.system_alerts.record = original_record
+
+    assert len(calls) == 2, f"expected the loop to still attempt the SECOND bridge, not abort the whole " \
+                            f"cycle on the first bridge's communicate() failure - got {len(calls)} Popen call(s)"
+    assert len(alerts) == 1, f"expected exactly one system_alerts.record() call for the bridge whose " \
+                             f"communicate() failed - got {alerts}"
+    (source, message, severity), kwargs = alerts[0]
+    assert source == "flaky", f"alert must be recorded under the FAILING bridge's own label - got {source!r}"
+    assert severity == "critical", severity
+    print("PASS run_bridges.py: a bridge whose communicate() raises an unanticipated exception is reported "
+          "under its own source, and the OTHER bridge in the same cycle still runs - not a silent, "
+          "whole-cycle loss, the same protection already built for Popen()/timeout/decode failures")
+
+
 if __name__ == "__main__":
     test_poll_forever_unit()
     test_max_runtime_uses_an_injectable_clock_not_the_real_one()
@@ -460,4 +528,5 @@ if __name__ == "__main__":
     test_timeout_kills_the_whole_process_group()
     test_a_bridge_that_fails_to_even_start_is_reported_not_silently_lost()
     test_a_bridge_that_writes_invalid_utf8_does_not_crash_the_whole_cycle()
+    test_a_bridge_whose_communicate_raises_something_unanticipated_does_not_crash_the_whole_cycle()
     print("All bridge-loop smoke tests passed.")

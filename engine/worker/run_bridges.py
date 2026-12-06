@@ -189,43 +189,66 @@ class BridgeRunner:
                                      "critical", context={"bridge": label, "script": os.path.relpath(path, REPO_ROOT)})
                 continue
             try:
-                stdout, stderr = p.communicate(timeout=self.timeout)
-            except subprocess.TimeoutExpired:
                 try:
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass  # already gone between the timeout firing and here
-                stdout, stderr = p.communicate()
-                broken.append(f"{label} timed out after {self.timeout}s")
-                out = stdout + stderr
-                # source=label (e.g. "pack", "narrative"), not the generic
-                # "worker" this used before 2026-10-25 - Sarel's own ask,
-                # after a real backlog triage found every bridge crash
-                # showing up under one shared source, with the actual bridge
-                # buried in context.bridge where it was easy to miss when
-                # filtering /admin by source. context.bridge is kept too,
-                # for anyone who already filters on it.
-                system_alerts.record(label, f"The {label} bridge pass timed out after {self.timeout}s and was killed",
-                                     "critical", detail=out[-8000:] or None,
+                    stdout, stderr = p.communicate(timeout=self.timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass  # already gone between the timeout firing and here
+                    stdout, stderr = p.communicate()
+                    broken.append(f"{label} timed out after {self.timeout}s")
+                    out = stdout + stderr
+                    # source=label (e.g. "pack", "narrative"), not the generic
+                    # "worker" this used before 2026-10-25 - Sarel's own ask,
+                    # after a real backlog triage found every bridge crash
+                    # showing up under one shared source, with the actual bridge
+                    # buried in context.bridge where it was easy to miss when
+                    # filtering /admin by source. context.bridge is kept too,
+                    # for anyone who already filters on it.
+                    system_alerts.record(label, f"The {label} bridge pass timed out after {self.timeout}s and was killed",
+                                         "critical", detail=out[-8000:] or None,
+                                         context={"bridge": label, "script": os.path.relpath(path, REPO_ROOT)})
+                    continue
+                lines = [ln for ln in (stdout + stderr).splitlines() if ln.strip()]
+                meaningful = [ln for ln in lines if not ln.startswith(QUIET_PREFIXES)]
+                if meaningful:
+                    did_something += 1
+                    for ln in meaningful:
+                        self.log(f"{label}: {ln}")
+                if p.returncode != 0:
+                    broken.append(f"{label} exited {p.returncode}")
+                    # The pass itself broke (crash, missing env, Supabase down) -
+                    # nobody watches this log, so it goes to system_alerts.
+                    tail = "\n".join(lines[-80:])
+                    last = next((ln for ln in reversed(lines) if not ln.startswith("[system-alert]")), "")
+                    # source=label, same reasoning as the timeout branch above.
+                    system_alerts.record(label, f"The {label} bridge pass failed (exit {p.returncode}): {last[:300]}",
+                                         "critical", detail=tail or None,
+                                         context={"bridge": label, "script": os.path.relpath(path, REPO_ROOT),
+                                                  "exit_code": p.returncode})
+            except Exception as e:
+                # QA pass, 2026-12-06 (worker/job-queue rotation): the two
+                # branches above already guard the two SPECIFIC failure
+                # shapes found one QA pass at a time over the past month
+                # (subprocess.TimeoutExpired, and - separately, see the
+                # Popen() try/except just above this one - an OSError from
+                # launching the subprocess itself). Neither guards anything
+                # ELSE communicate() or the exit-code/output handling right
+                # after it might raise (a closed pipe, a transient fork/IO
+                # failure, a future bug in this same block) - which used to
+                # raise straight out of run_once(), uncaught, aborting the
+                # WHOLE cycle (every bridge scheduled after this one skipped
+                # too) with no system_alerts.record() for it either, the
+                # identical consequence the Popen-OSError and invalid-UTF-8
+                # fixes above were each built to prevent for their own
+                # channel. One general safety net here, rather than waiting
+                # for a fourth specific exception type to be found and
+                # fixed the same way all over again.
+                broken.append(f"{label} failed: {type(e).__name__}: {e}")
+                system_alerts.record(label, f"The {label} bridge pass failed unexpectedly: {type(e).__name__}: {e}",
+                                     "critical", exc=e,
                                      context={"bridge": label, "script": os.path.relpath(path, REPO_ROOT)})
-                continue
-            lines = [ln for ln in (stdout + stderr).splitlines() if ln.strip()]
-            meaningful = [ln for ln in lines if not ln.startswith(QUIET_PREFIXES)]
-            if meaningful:
-                did_something += 1
-                for ln in meaningful:
-                    self.log(f"{label}: {ln}")
-            if p.returncode != 0:
-                broken.append(f"{label} exited {p.returncode}")
-                # The pass itself broke (crash, missing env, Supabase down) -
-                # nobody watches this log, so it goes to system_alerts.
-                tail = "\n".join(lines[-80:])
-                last = next((ln for ln in reversed(lines) if not ln.startswith("[system-alert]")), "")
-                # source=label, same reasoning as the timeout branch above.
-                system_alerts.record(label, f"The {label} bridge pass failed (exit {p.returncode}): {last[:300]}",
-                                     "critical", detail=tail or None,
-                                     context={"bridge": label, "script": os.path.relpath(path, REPO_ROOT),
-                                              "exit_code": p.returncode})
         if broken:
             raise RuntimeError("; ".join(broken))
         return did_something
