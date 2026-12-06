@@ -345,7 +345,27 @@ export async function runClarificationWindow(supabase: SupabaseService, appUrl: 
   for (const task of tasks) {
     const key = `${task.company_id}:${task.tender_id}`;
     if (stageByKey.has(key)) continue;
-    const { data: pack } = await supabase.from("tender_packs").select("pipeline_stage").eq("company_id", task.company_id).eq("tender_id", task.tender_id).maybeSingle();
+    // Finding 538 (standing QA/robustness review, 2026-12-06, notify
+    // rotation, 19th lap): this used to destructure only `{ data: pack }`,
+    // never `error` - the only one of this file's own secondary reads to
+    // swallow a failed read completely silently. isClarificationCandidate()
+    // deliberately keeps (doesn't exclude) a null pipeline_stage for the
+    // genuine "no tender_packs row at all for this company+tender" case
+    // (its own doc comment), so a TRANSIENT read failure here used to be
+    // completely indistinguishable, in the logs, from that confirmed-absent
+    // case - unlike runPrintCutoff's own `tenders` read (line ~163) and
+    // runBriefingReminders' own cancelled-briefing docs read (line ~268-269),
+    // both of which log a failed read with console.error before falling
+    // back the same "fail open" way. The fallback behaviour here is
+    // unchanged (still treated as null/kept, matching this file's own
+    // established "fail open" choice for every other secondary
+    // suppression check) - only the silence is fixed, so a real,
+    // company/tender-scoped failure is now visible to an engineer instead
+    // of invisible.
+    const { data: pack, error: packError } = await supabase.from("tender_packs").select("pipeline_stage").eq("company_id", task.company_id).eq("tender_id", task.tender_id).maybeSingle();
+    if (packError) {
+      console.error(`clarification-window: could not read tender_packs.pipeline_stage for company ${task.company_id}, tender ${task.tender_id} - treating as unknown (kept, not suppressed)`, packError);
+    }
     stageByKey.set(key, pack?.pipeline_stage ?? null);
   }
 
