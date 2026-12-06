@@ -105,6 +105,23 @@ def part1():
     check(dd.flag_update({**flagged, "verdict": "not_a_fit"}, "possible") is None,
           "partial recovery (still below 'was'): flag kept")
 
+    # Finding (discovery rotation, 2026-12-06): reasons_before is a legitimate
+    # EMPTY LIST for a real row - every writer of the `reasons` column
+    # (assess_tender.py, seed_supabase_opportunities.py, watch_new_tenders.py)
+    # explicitly guards with `... or []`, and this same module's own
+    # pending_digest_downgrades() does the identical `r.get("reasons") or []`
+    # for the exact same reason - so a tender whose first-ever verdict had no
+    # citable reasons at all genuinely stores reasons_before=[] after its
+    # first downgrade. A SECOND downgrade inside that same open flag chain
+    # must still preserve that true original [] - not silently replace it
+    # with whatever reasons the verdict happened to carry in between.
+    empty_reasons_flag = {"verdict": "possible", "reasons": ["a reason that only applies at 'possible'"],
+                          "downgraded_from": "strong_fit", "reasons_before": [], "downgrade_acknowledged_at": None}
+    f4 = dd.flag_update(empty_reasons_flag, "not_a_fit")
+    check(f4["downgraded_from"] == "strong_fit" and f4["reasons_before"] == [],
+          "an open flag's genuinely-empty original reasons_before survives a further drop, not replaced by the "
+          "in-between verdict's own reasons")
+
     guard = {"company_id": None, "legal_name": "Synthetic Guarding CC", "key": "g",
              "profile": {"disciplines": ["security_facilities"], "bee_level": 1, "black_ownership_pct": 100,
                          "has_cidb_grading": False, "offices": [{"province": "Northern Cape", "district_municipality": None,

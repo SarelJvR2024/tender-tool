@@ -74,9 +74,25 @@ def flag_update(existing, new_verdict, cause=None, now=None):
     if is_downgrade(current, new_verdict):
         best = was if open_flag and FIT_RANK.get(was, -1) > FIT_RANK.get(current, -1) else current
         now = now or datetime.datetime.now(datetime.timezone.utc).isoformat()
+        # Keeping the original flag's own reasons_before (best == was and
+        # open_flag): an `or` chain here used to treat a genuinely EMPTY
+        # list the same as "never stored" and fall through to the current
+        # verdict's own reasons - but reasons=[] is a real, deliberately
+        # handled state (every writer of this column - assess_tender.py,
+        # seed_supabase_opportunities.py, watch_new_tenders.py, and this
+        # same module's own pending_digest_downgrades() - guards it with the
+        # identical `... or []`), so a tender whose first downgrade had
+        # genuinely no citable reasons would silently have that true
+        # reasons_before overwritten by whatever reasons the IN-BETWEEN
+        # verdict happened to carry, on the very next drop - the same kind
+        # of silent data loss `downgraded_from` is carefully preserved
+        # against just above. Found 2026-12-06, discovery rotation.
+        if best == was and open_flag and existing.get("reasons_before") is not None:
+            reasons_before = existing.get("reasons_before")
+        else:
+            reasons_before = existing.get("reasons") or []
         return {"downgraded_from": best, "downgraded_at": now, "downgrade_cause": cause,
-                "reasons_before": (existing.get("reasons_before") if best == was and open_flag else None)
-                or existing.get("reasons") or [],
+                "reasons_before": reasons_before,
                 "downgrade_acknowledged_at": None, "downgrade_acknowledged_by": None, "downgrade_digested_at": None}
     if was and FIT_RANK.get(new_verdict, -1) >= FIT_RANK.get(was, 99):
         return {k: None for k in FLAG_COLUMNS}  # back to (at least) where it was: no longer a downgrade
