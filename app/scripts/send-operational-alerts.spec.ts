@@ -295,4 +295,35 @@ describe("runClarificationWindow", () => {
     expect(result.candidates).toBe(manyTasks.length);
     expect(dryRunRows.length).toBe(manyTasks.length);
   });
+
+  it("logs a pipeline_stage read failure for the per-task submission-suppression lookup, instead of silently treating it the same as 'no tender_packs row at all' (Finding 538)", async () => {
+    // Real gap found this pass (notify rotation, 19th lap): this stage's own
+    // per-task `tender_packs` lookup (stageByKey) destructures only `{ data:
+    // pack }`, never `error` - unlike every sibling secondary-read in this
+    // same file (runPrintCutoff's own tenders read, runBriefingReminders'
+    // own tendersWithCancelledBriefing() docs read), both of which log a
+    // failed read with console.error before falling back. A transient
+    // Supabase failure reading THIS task's real pipeline_stage is silently
+    // indistinguishable from the genuine "no tender_packs row for this
+    // company+tender" case clarificationWindowReminders.ts's own
+    // isClarificationCandidate() deliberately treats as "keep" (not
+    // excluded) - so a real read failure here gets the exact same silent
+    // "keep" outcome as a confirmed-absent row, with nothing logged to see
+    // it happened at all.
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const from = vi.fn((table: string) => {
+      if (table === "tender_tasks") return makeBuilder([task]);
+      if (table === "tender_packs") return makeBuilder(null, { message: "simulated transient Supabase failure reading pipeline_stage" });
+      throw new Error(`unexpected table ${table}`);
+    });
+    const rpc = vi.fn(async (name: string) => {
+      if (name === "company_notification_recipients") return { data: [{ email: "bids@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      if (name === "record_operational_alert_sent") return { data: true, error: null };
+      return { data: null, error: null };
+    });
+    const supabase = { from, rpc };
+    await runClarificationWindow(supabase as never, "https://app.example", baseOpts, []);
+    expect(consoleErrorSpy).toHaveBeenCalled();
+    consoleErrorSpy.mockRestore();
+  });
 });
