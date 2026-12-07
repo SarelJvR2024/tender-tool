@@ -244,10 +244,27 @@ def rank_candidates(people, position, closing_date):
     "SUGGESTED" person simply depending on which one happened to be listed
     first in the profile, and that pick could silently disagree with what
     the same company's live Tender Workspace would rank first for the
-    identical position."""
+    identical position.
+
+    QA pass, 2026-12-07: `-1` is the sentinel meant to rank a person with NO
+    known experience (years_experience is None - no initial_graduated date
+    on file at all) below every person with a real, confirmed figure - but
+    `c["years_experience"] or -1` also substitutes `-1` for a confirmed 0,
+    since 0 is falsy in Python. years_experience_at() genuinely returns 0
+    for a real, recently-qualified candidate (graduated under ~6 months
+    before the tender's closing date, round((closing_date - grad).days /
+    365.25) == 0) - not a hypothetical: reproduced directly with the real,
+    unmodified function. The bug: that candidate's CONFIRMED "0 years" then
+    sorted identically to a different candidate with NO qualification data
+    whatsoever (years_experience is None), so an unrelated "Aaron" with
+    zero evidence either way out-ranked a "Zach" with a known, if recent,
+    qualification - purely on name, the exact tie-break this docstring's
+    own 2026-10-21 fix was written to make meaningful rather than
+    arbitrary. Same falsy-vs-absent conflation bug class this codebase has
+    repeatedly had to fix elsewhere (booleans-as-ints, 0-vs-None)."""
     return sorted(
         (score_candidate(pid, p, position, closing_date) for pid, p in people.items()),
-        key=lambda c: (-c["score"], -(c["years_experience"] or -1), c["name"] or ""),
+        key=lambda c: (-c["score"], -(c["years_experience"] if c["years_experience"] is not None else -1), c["name"] or ""),
     )
 
 

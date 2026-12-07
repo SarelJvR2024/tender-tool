@@ -815,6 +815,29 @@ def test_cv_download_target_uses_the_safe_storage_path_not_the_raw_original_file
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_rank_candidates_confirmed_zero_years_outranks_no_experience_data_at_all():
+    print("QA pass, 2026-12-07: this file's own rank_candidates() (the live Tender Workspace "
+          "re-ranking) has the same -1-sentinel-vs-falsy-0 conflation bug as its sibling copy in "
+          "engine/pack_generator/suggest_pack.py - see that file's own test for the full write-up.")
+    closing = datetime.date(2026, 12, 1)
+    position = {"code": "DS1", "description": "Structures Specialist"}
+    recent_grad = {"id": "z", "name": "Zach ConfirmedZeroYears", "description": "Structures specialist",
+                  "initial_graduated": (closing - datetime.timedelta(days=60)).isoformat()}
+    no_data = {"id": "a", "name": "Aaron UnknownExperience", "description": "Structures specialist",
+              "initial_graduated": None}
+    ranked = ppj.rank_candidates([no_data, recent_grad], [], position, closing)
+    by_id = {c["person_id"]: c for c in ranked}
+    check("the confirmed-0-years candidate's years_experience is really 0, not None (sanity check)",
+          by_id["z"]["years_experience"] == 0, by_id["z"])
+    check("the no-data candidate's years_experience is really None (sanity check)",
+          by_id["a"]["years_experience"] is None, by_id["a"])
+    check("same score for both (keyword match only, tie-break is what's under test)",
+          ranked[0]["score"] == ranked[1]["score"], ranked)
+    check("the candidate with a confirmed (if recent) qualification outranks the one with no data "
+          "at all - 'Aaron' winning on name alone would mean the two were wrongly tied",
+          ranked[0]["name"] == "Zach ConfirmedZeroYears", ranked)
+
+
 def main():
     test_fail_stale_jobs_recovers_a_stuck_sanral_job_and_survives_a_malformed_one()
     test_adapt_person_carries_sacnasp_and_sagc_through()
@@ -831,6 +854,7 @@ def main():
     test_sync_tender_requirements_and_b7_setup_alerts_carry_company_id()
     test_sync_tender_requirements_mid_batch_insert_failure_does_not_strand_a_tender_on_a_partial_position_list()
     test_cv_download_target_uses_the_safe_storage_path_not_the_raw_original_filename()
+    test_rank_candidates_confirmed_zero_years_outranks_no_experience_data_at_all()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
