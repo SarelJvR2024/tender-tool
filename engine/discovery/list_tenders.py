@@ -61,6 +61,20 @@ def _parse_row(row):
     if len(row) < 6:
         raise ValueError(f"row has only {len(row)} cell(s), need 6: {row!r}")
     ref_cell, project_type, province, description, queries_to, closing_date = row[:6]
+    # Same "SANRAL's own JSON response can't be trusted to hold the shape
+    # this script expects" premise this function's own cell-count check
+    # above already acts on - closing_date.strip() below crashes with an
+    # AttributeError (not the ValueError/TypeError fetch_tenders()'s own
+    # per-row try/except catches) the moment this cell is anything but a
+    # string or None, e.g. a raw numeric timestamp. Confirmed real and
+    # reachable directly: a row otherwise identical to a real one, with
+    # closing_date as a plain int, raised AttributeError straight out of
+    # this function - uncaught by fetch_tenders()'s isolation, losing
+    # every OTHER well-formed tender in that same response too, the exact
+    # consequence the 2026-11-03 fix above exists to prevent for a
+    # short row, just not for this shape. QA pass, 2026-12-07.
+    if closing_date is not None and not isinstance(closing_date, str):
+        raise ValueError(f"closing_date cell is {type(closing_date).__name__}, not text: {closing_date!r}")
     m = ROW_LINK_RE.search(ref_cell)
     href = m.group("href") if m else None
     reference = html.unescape(m.group("ref")).strip() if m else _clean_text(ref_cell)
