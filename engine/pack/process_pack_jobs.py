@@ -1144,13 +1144,21 @@ CANDIDATE_KEYS = ("person_id", "name", "score", "years_experience", "ecsa_level"
 def rank_candidates(people_rows, projects, position, closing_date):
     """score_candidate() for every person against one position, highest score
     first (ties: more years' experience, then name - stated, not hidden).
-    `position` = {"code", "description"} as tender_requirements holds it."""
+    `position` = {"code", "description"} as tender_requirements holds it.
+
+    QA pass, 2026-12-07: same `-1`-sentinel-vs-falsy-0 conflation bug as this
+    file's sibling copy, engine/pack_generator/suggest_pack.py's own
+    rank_candidates() - see that function's own docstring for the full
+    write-up and a direct reproduction. `years_experience` is a real,
+    reachable 0 for a recently-qualified candidate (graduated under ~6
+    months before closing); `or -1` silently treated that confirmed fact
+    the same as a candidate with no qualification data on file at all."""
     ranked = []
     for row in people_rows:
         person = adapt_person(row, [p for p in projects if p["person_id"] == row["id"]])
         c = score_candidate(row["id"], person, {"description": position.get("description") or ""}, closing_date)
         ranked.append({k: c.get(k) for k in CANDIDATE_KEYS})
-    ranked.sort(key=lambda c: (-c["score"], -(c["years_experience"] or -1), c["name"] or ""))
+    ranked.sort(key=lambda c: (-c["score"], -(c["years_experience"] if c["years_experience"] is not None else -1), c["name"] or ""))
     return ranked
 
 

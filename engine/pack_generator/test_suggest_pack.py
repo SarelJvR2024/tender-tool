@@ -221,8 +221,30 @@ def test_years_experience_at_survives_a_malformed_non_string_initial_graduated()
           sp.years_experience_at(_person("P", "2015-03-01", "e"), CLOSING) == 12)
 
 
+def test_confirmed_zero_years_outranks_a_candidate_with_no_experience_data_at_all():
+    print("QA pass, 2026-12-07: a candidate with a CONFIRMED 0 years' experience (recently "
+          "qualified) must not tie with - and lose the name tie-break to - a candidate with NO "
+          "qualification data on file at all (years_experience is None, genuinely unknown).")
+    position = {"code": "DS1", "description": "Structures Specialist"}
+    # Graduated 60 days before closing: years_experience_at() rounds this to a real, confirmed 0.
+    recent_grad = _person("Zach ConfirmedZeroYears", (CLOSING - datetime.timedelta(days=60)).isoformat(),
+                          "Structures specialist")
+    no_data = _person("Aaron UnknownExperience", None, "Structures specialist")
+    check("the confirmed-0-years candidate's years_experience is really 0, not None (sanity check)",
+          sp.score_candidate("z", recent_grad, position, CLOSING)["years_experience"] == 0)
+    check("the no-data candidate's years_experience is really None (sanity check)",
+          sp.score_candidate("a", no_data, position, CLOSING)["years_experience"] is None)
+    ranked = _rank({"a": no_data, "z": recent_grad}, position)
+    check("same score for both (keyword match only, tie-break is what's under test)",
+          ranked[0]["score"] == ranked[1]["score"], ranked)
+    check("the candidate with a confirmed (if recent) qualification outranks the one with no data "
+          "at all - 'Aaron' winning on name alone would mean the two were wrongly tied",
+          ranked[0]["name"] == "Zach ConfirmedZeroYears", ranked)
+
+
 def main():
     test_tied_score_breaks_by_years_regardless_of_profile_order()
+    test_confirmed_zero_years_outranks_a_candidate_with_no_experience_data_at_all()
     test_genuine_score_difference_still_wins_over_years()
     test_tied_score_and_years_breaks_by_name()
     test_a_person_with_projects_explicitly_null_does_not_crash_scoring_for_everyone_else()
