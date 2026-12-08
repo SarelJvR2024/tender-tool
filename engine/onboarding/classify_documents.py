@@ -520,7 +520,16 @@ def validate_proposal(data, text, local_ids):
             elif precision != "day":
                 verified = False
             value = iso
-        if f in NUMBER_FIELDS and not isinstance(value, (int, float)):
+        # QA pass, 2026-12-08 (Finding 545): `bool` is a subclass of `int` in
+        # Python, so a model answer of "value": true/false for cover_zar/
+        # project_value_rm (a malformed or hallucinated response - this
+        # codebase already treats "the model ignored its own schema" as real
+        # elsewhere, e.g. extract_cv_fields.py's sibling value_rm fix,
+        # Finding 524, the identical bug class in this file's own stated
+        # precedent) passed this check unchanged: `isinstance(True, (int,
+        # float))` is True, so the literal Python bool sailed through as a
+        # "verified" field value with zero warning, confirmed directly.
+        if f in NUMBER_FIELDS and (isinstance(value, bool) or not isinstance(value, (int, float))):
             warnings.append(f"'{value}' isn't a number; check it.")
             value, verified = None, False
         if value is not None:
