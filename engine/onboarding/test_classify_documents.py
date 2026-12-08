@@ -317,6 +317,24 @@ def test_bank_insurance_iso_and_experience():
           "reference letter fields verified")
 
 
+def test_boolean_number_field_does_not_sail_through_as_a_verified_value():
+    print("3d-2. Finding 545: a model answer of true/false for cover_zar/project_value_rm (bool is a subclass "
+          "of int in Python) must not sail through isinstance(value, (int, float)) as a 'verified' number")
+    text = "Cover amount: R5,000,000"
+    pi_answer = {"document_kind": "pi_insurance_certificate", "document_kind_reason": "PI schedule.",
+                 "fields": [{"field": "cover_zar", "value": True, "evidence": "Cover amount: R5,000,000"}],
+                 "parse_problems": []}
+    prop, _ = cd.validate_proposal(pi_answer, text, [])
+    check("cover_zar" not in prop["fields"], "a boolean cover_zar is dropped, not stored as a verified value")
+
+    exp_text = "Project value: R0"
+    exp_answer = {"document_kind": "experience_reference_letter", "document_kind_reason": "Reference letter.",
+                  "fields": [{"field": "project_value_rm", "value": False, "evidence": "Project value: R0"}],
+                  "parse_problems": []}
+    prop, _ = cd.validate_proposal(exp_answer, exp_text, [])
+    check("project_value_rm" not in prop["fields"], "a boolean (False) project_value_rm is dropped too")
+
+
 def test_unrouted_kinds():
     print("3e. professional_registration_other and unknown: never auto-routed")
     text = "ENGINEERING COUNCIL OF SOUTH AFRICA\nRegistration no. 20169999\nHolder: Naledi Test-Mokoena\n"
@@ -522,6 +540,7 @@ def main():
         test_bbbee_and_sars()
         test_id_document()
         test_bank_insurance_iso_and_experience()
+        test_boolean_number_field_does_not_sail_through_as_a_verified_value()
         test_unrouted_kinds()
         test_quote_verification_gate()
         test_llm_call()
