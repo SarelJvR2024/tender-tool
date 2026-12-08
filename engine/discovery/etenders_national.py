@@ -243,8 +243,22 @@ def fetch_site_categories(status=1, page_size=SITE_PAGE_SIZE, max_pages=SITE_MAX
         total = data.get("recordsTotal", total)
         rows = data.get("data") or []
         for r in rows:
-            if r.get("id") is not None and r.get("category"):
-                out[str(r["id"])] = {"category": r["category"].strip(), "category_id": r.get("categoriesID")}
+            category = r.get("category")
+            # QA pass, 2026-12-08 (Finding 546): this function's own docstring
+            # promises "a site outage never stops Discovery" - a single row
+            # whose category comes back as a non-string JSON value (this is
+            # an external AJAX DataTables response, the identical source
+            # shape Finding 543 already found returning a non-string value
+            # for a different field on a sibling site) raised an uncaught
+            # AttributeError straight out of this function, on `.strip()`,
+            # with no isolation anywhere between here and watch_new_tenders.
+            # py's own main() - crashing the WHOLE daily discovery run, every
+            # company, for one bad row's own category field, directly
+            # contradicting this function's own stated contract. Confirmed
+            # directly: a fake row with category=12345 raised
+            # "AttributeError: 'int' object has no attribute 'strip'".
+            if r.get("id") is not None and isinstance(category, str) and category:
+                out[str(r["id"])] = {"category": category.strip(), "category_id": r.get("categoriesID")}
         if len(rows) < page_size or (total is not None and start + page_size >= total):
             break
     note = f"{len(out)} tender categories read from the eTenders site"

@@ -129,11 +129,29 @@ def test_normal_multi_page_success_unaffected():
           [r["id"] for r in result] == ["a", "b", "c"], result)
 
 
+def test_fetch_site_categories_non_string_category_does_not_crash_the_whole_fetch():
+    print("fetch_site_categories: a row whose category comes back as a non-string JSON value "
+          "(Finding 546) must not crash the whole fetch - this function's own docstring promises "
+          "'a site outage never stops Discovery'")
+
+    def stub(start, length, status):
+        if start == 0:
+            return {"recordsTotal": 2, "data": [{"id": 5, "category": 12345, "categoriesID": 3},
+                                                 {"id": 6, "category": "Civil Engineering", "categoriesID": 4}]}
+        return {"recordsTotal": 2, "data": []}
+
+    out, note = en.fetch_site_categories(fetch_page=stub, max_pages=5)
+    check("does not raise", True)
+    check("the non-string row is skipped, not stored", "5" not in out, out)
+    check("the genuinely good row is still read correctly", out.get("6") == {"category": "Civil Engineering", "category_id": 4}, out)
+
+
 if __name__ == "__main__":
     test_total_fetch_failure_raises_not_silently_empty()
     test_partial_success_after_some_pages_still_returns_what_it_has()
     test_genuine_zero_releases_does_not_raise()
     test_normal_multi_page_success_unaffected()
+    test_fetch_site_categories_non_string_category_does_not_crash_the_whole_fetch()
 
     if FAILS:
         print(f"\n{len(FAILS)} FAILURE(S): {FAILS}")
