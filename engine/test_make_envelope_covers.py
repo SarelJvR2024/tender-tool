@@ -99,6 +99,40 @@ def test_control_character_in_company_fields_does_not_crash():
                   f"{type(e).__name__}: {e}")
 
 
+def test_nra_ref_that_is_nothing_but_control_characters_does_not_crash():
+    print("make_outer(): an nra_ref that is NOTHING BUT control characters (a worse-case OCR "
+          "misread, sanitizing down to an empty string) must not crash cover generation - "
+          "Finding 544, a different crash (IndexError past the sanitizer) than the ValueError "
+          "the 2026-11-04 fix above guards against")
+    with tempfile.TemporaryDirectory() as out_dir:
+        try:
+            path = mec.make_outer(
+                _profile(), None, out_dir, "SANRAL R.396-010-2025/1F", "\x01\x02\x03",
+                "Routine maintenance of R396 Section 1", "2026-10-22", "12:00",
+            )
+            check("make_outer() does not crash on an all-control-character nra_ref", True)
+            check("the cover file was actually written", os.path.exists(path), path)
+        except Exception as e:
+            check("make_outer() does not crash on an all-control-character nra_ref", False,
+                  f"{type(e).__name__}: {e}")
+
+
+def test_description_that_is_nothing_but_control_characters_does_not_crash():
+    print("make_outer(): a description that is NOTHING BUT control characters must not crash "
+          "cover generation either - the same gap, a second real field")
+    with tempfile.TemporaryDirectory() as out_dir:
+        try:
+            path = mec.make_outer(
+                _profile(), None, out_dir, "SANRAL R.396-010-2025/1F", "NRA 2026/0071",
+                "\x01\x02\x03", "2026-10-22", "12:00",
+            )
+            check("make_outer() does not crash on an all-control-character description", True)
+            check("the cover file was actually written", os.path.exists(path), path)
+        except Exception as e:
+            check("make_outer() does not crash on an all-control-character description", False,
+                  f"{type(e).__name__}: {e}")
+
+
 def test_real_text_with_no_control_characters_is_unchanged():
     print("_safe_text(): ordinary real text with no control characters is returned byte-identical")
     real = "Routine ad-hoc maintenance of R396 Section 1 (Gqeberha)"
@@ -109,6 +143,8 @@ def main():
     test_control_character_in_description_does_not_crash_the_outer_cover()
     test_control_character_in_delivery_address_does_not_crash_an_inner_cover()
     test_control_character_in_company_fields_does_not_crash()
+    test_nra_ref_that_is_nothing_but_control_characters_does_not_crash()
+    test_description_that_is_nothing_but_control_characters_does_not_crash()
     test_real_text_with_no_control_characters_is_unchanged()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)

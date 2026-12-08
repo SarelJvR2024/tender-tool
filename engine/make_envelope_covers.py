@@ -95,10 +95,23 @@ def _addressee_block(d, delivery_address=None):
 
 
 def _tender_block(d, contract_no, nra_ref, description, closing_date, closing_time):
+    # QA pass, 2026-12-08 (Finding 544): _safe_text() above strips control
+    # characters, but a field that is NOTHING BUT control characters (a
+    # realistic worse-case OCR misread of nra_ref/description, the same
+    # uncontrolled source this file's own 2026-11-04 fix already documents)
+    # sanitizes down to an empty string. python-docx's own add_paragraph()
+    # adds no run at all for an empty string (confirmed directly against the
+    # installed python-docx: `if text: paragraph.add_run(text)`), so
+    # `p.runs[0]` then raised IndexError - a DIFFERENT crash than the
+    # ValueError the 2026-11-04 fix guards against, past that fix's own
+    # sanitizer rather than caught by it, and still with no try/except
+    # anywhere between here and assemble_pack.py's envelope-covers step -
+    # crashing the whole pack build, not just the cover sheets.
     for line in [f"CONTRACT {contract_no}", nra_ref, description.upper()]:
         p = d.add_paragraph(_safe_text(line))
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        p.runs[0].bold = True
+        if p.runs:
+            p.runs[0].bold = True
     d.add_paragraph()
     p = d.add_paragraph(_safe_text(f"TENDER CLOSES: {closing_date} AT {closing_time}"))
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
