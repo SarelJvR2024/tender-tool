@@ -151,12 +151,20 @@ def fetch_documents(tender_id):
 def normalize(entry, docs=None):
     kind = classify(entry)
     title = sh.clean(entry.get("HEADER_DESC")) or sh.clean(entry.get("SUMMARY"))
+    # QA pass, Finding 549: entry.get("DESCRIPTION") being truthy (a non-
+    # empty string) does NOT mean sh.clean() of it is also truthy - a
+    # whitespace-only value ("   ") is truthy here but sh.clean() correctly
+    # reduces it to None, and the old code chained `.title()` straight onto
+    # that with no guard, raising AttributeError on a real, realistic entry
+    # shape (a blank-padded field, not a malformed one). Cleaned once, up
+    # front, same as every other field in this function already does.
+    department = sh.clean(entry.get("DESCRIPTION"))
     rel = sh.release(
         ocid=f"eskom-bulletin:{entry['TENDER_ID']}",
         contract_number=sh.clean(entry.get("REFERENCE")),
         title=title,
         description=sh.clean(entry.get("SCOPE_DETAILS")) or title,
-        buyer="ESKOM" + (f" - {sh.clean(entry.get('DESCRIPTION')).title()}" if entry.get("DESCRIPTION") else ""),
+        buyer="ESKOM" + (f" - {department.title()}" if department else ""),
         procurement_category=None,
         closing_date=sh.iso_sast(entry.get("CLOSING_DATE")),
         opening_date=sh.iso_sast(entry.get("PUBLISHEDDATE")),
@@ -189,7 +197,16 @@ def fetch_releases(with_documents=True, log=print):
             except Exception as ex:  # one entry's documents failing must not lose the listing
                 log(f"  WARNING: Eskom documents for {e.get('REFERENCE')} failed: {ex}")
             time.sleep(PAUSE_S)
-        out.append(normalize(e, docs))
+        # QA pass, Finding 549: normalize() itself used to run unguarded here
+        # - any single malformed entry raising (the .title()-on-None crash
+        # just fixed above, or any future one) aborted this ENTIRE function,
+        # losing every OTHER already-processed entry too (up to ~300 a real
+        # run covers), not just the bad one. Same "one bad item never fails
+        # the batch" guard list_tenders.py's own per-row loop already uses.
+        try:
+            out.append(normalize(e, docs))
+        except Exception as ex:
+            log(f"  WARNING: Eskom entry {e.get('REFERENCE')} (TENDER_ID {e.get('TENDER_ID')}) failed to normalise: {ex}")
     tenders = sum(1 for r in out if not r["notice_kind"])
     log(f"  Eskom Tender Bulletin: {len(out)} entries ({tenders} tenders, {len(out) - tenders} notices)")
     return out
