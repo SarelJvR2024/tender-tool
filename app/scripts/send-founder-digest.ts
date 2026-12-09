@@ -95,12 +95,27 @@ export async function countActiveSubscriptions(supabase: SupabaseService): Promi
   // Paginated via fetchAllRows(), not a plain `.select()` - see
   // MAX_COMPANY_SUBSCRIPTION_ROWS's own comment above for why this table is
   // exactly as liable to hit PostgREST's 1000-row cap as `companies` itself.
+  //
+  // .order("id") - standing QA/robustness review, Finding 548: fetchAllRows()
+  // itself has no way to enforce a stable row order across its separate
+  // page() calls (it only sees the caller's own query); this query had NO
+  // `.order()` at all, so PostgREST/Postgres was free to return
+  // company_subscriptions rows in a genuinely different relative order
+  // between the two separate HTTP requests fetchAllRows makes once this
+  // table passes 1000 rows - no ORDER BY means the row order across two
+  // separate statement executions is formally unspecified, not merely
+  // "stable but arbitrary". A page boundary falling where that happens
+  // silently skips some rows and duplicates others, under- or over-counting
+  // "active paid subscriptions" with no error raised. `id` is this table's
+  // own primary key (migration 0078), so it's always available as a tie-
+  // breaker whether or not it's in the select list.
   const { rows: data, error } = await fetchAllRows<{ company_id: string; status: string; companies: { is_test_company: boolean } | null }>(
     (from, to) =>
       supabase
         .from("company_subscriptions")
         .select("company_id, status, companies(is_test_company)")
         .eq("status", "active")
+        .order("id")
         .range(from, to) as unknown as PromiseLike<{ data: { company_id: string; status: string; companies: { is_test_company: boolean } | null }[] | null; error: { message: string } | null }>,
     MAX_COMPANY_SUBSCRIPTION_ROWS,
   );
@@ -113,12 +128,19 @@ export async function countActiveSubscriptions(supabase: SupabaseService): Promi
 
 export async function countClosingWithin48h(supabase: SupabaseService, now: Date): Promise<number | null> {
   const windowEnd = now.getTime() + CLOSING_WINDOW_HOURS * 60 * 60 * 1000;
+  // .order("id") - same Finding 548 fix as countActiveSubscriptions() above:
+  // this read had no `.order()` either, so a tender_packs row past the
+  // 1000-row page boundary could be silently skipped across the two
+  // separate paginated requests. The `tenderIds` Set below already absorbs
+  // a duplicated row for free, but a skipped one still silently undercounts
+  // "tenders closing within 48h" with no error.
   const { rows: data, error } = await fetchAllRows<Record<string, unknown>>(
     (from, to) =>
       supabase
         .from("tender_packs")
         .select("tender_id, pipeline_stage, companies(is_test_company), tenders(closing_date)")
         .in("pipeline_stage", ACTIVE_PIPELINE_STAGES)
+        .order("id")
         .range(from, to),
     MAX_TENDER_PACK_ROWS,
   );

@@ -22,6 +22,7 @@ function makeBuilder(data: unknown, error: unknown, count: number | null = null)
     gte: () => builder,
     is: () => builder,
     in: () => builder,
+    order: () => builder, // Finding 548: production now calls .order("id") before .range()
     range: () => Promise.resolve({ data, error }),
     then: (resolve: (v: { data: unknown; error: unknown; count: unknown }) => unknown, reject?: (e: unknown) => unknown) =>
       Promise.resolve({ data, error, count }).then(resolve, reject),
@@ -98,7 +99,8 @@ describe("countActiveSubscriptions", () => {
       companies: { is_test_company: false },
     }));
     const range = vi.fn(async (from: number, to: number) => ({ data: allRows.slice(from, to + 1), error: null }));
-    const eq = vi.fn(() => ({ range }));
+    const order = vi.fn(() => ({ range }));
+    const eq = vi.fn(() => ({ order }));
     const select = vi.fn(() => ({ eq }));
     const from = vi.fn((table: string) => {
       if (table !== "company_subscriptions") throw new Error(`unexpected table ${table}`);
@@ -110,6 +112,62 @@ describe("countActiveSubscriptions", () => {
 
     expect(result).toBe(POSTGREST_PAGE_SIZE + 5);
     expect(range).toHaveBeenCalledTimes(2); // one full 1000-row page, then the 5-row remainder
+  });
+
+  it("without a stable order, a real company can be silently dropped from the count across the page boundary - Finding 548", async () => {
+    // Real incident this guards against: this query had NO `.order()` at
+    // all before fetchAllRows() pages it in two separate HTTP requests.
+    // Without an ORDER BY, Postgres/PostgREST make NO promise that two
+    // separate statement executions return rows in the same relative
+    // order - so a page boundary can land somewhere that makes the two
+    // requests' own row sets overlap and leave a gap, exactly like the
+    // Python-side "stable pagination tie-breaker" bug class (Findings
+    // 511/513/514/515/516/517), just with no ORDER BY at all rather than a
+    // merely non-unique one.
+    //
+    // Modelled here with a server double whose underlying row order
+    // alternates between ascending and descending id on each separate call
+    // - a deliberately adversarial but entirely legal "no ORDER BY" DB
+    // response. 1005 rows: ids 0-4 are test companies (excluded from the
+    // count either way), ids 5-999 are the 995 real active companies that
+    // land safely inside page one either way, and ids 1000-1004 are 5 MORE
+    // real active companies that only exist past the page boundary.
+    const TOTAL = POSTGREST_PAGE_SIZE + 5;
+    const row = (id: number) => ({ company_id: `c${id}`, status: "active", companies: { is_test_company: id < 5 } });
+    const ascending = Array.from({ length: TOTAL }, (_, id) => row(id));
+    const descending = [...ascending].reverse();
+    let calls = 0;
+    let orderRequested = false; // flips true only if the real code sends .order("id")
+    const range = vi.fn(async (from: number, to: number) => {
+      calls += 1;
+      // A real ORDER BY pins every statement execution to the same order;
+      // with none, Postgres is free to flip between calls - modelled here
+      // as alternating ascending/descending.
+      const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+      return { data: ordered.slice(from, to + 1), error: null };
+    });
+    const order = vi.fn((col: string) => {
+      orderRequested = col === "id";
+      return { range };
+    });
+    const eq = vi.fn(() => ({ order, range })); // tolerate a caller that still hasn't added .order() too
+    const select = vi.fn(() => ({ eq }));
+    const from = vi.fn((table: string) => {
+      if (table !== "company_subscriptions") throw new Error(`unexpected table ${table}`);
+      return { select };
+    });
+    const supabase = { from } as unknown as Parameters<typeof countActiveSubscriptions>[0];
+
+    const result = await countActiveSubscriptions(supabase);
+
+    // True answer: 995 (ids 5-999) + 5 (ids 1000-1004) = 1000 real active
+    // subscriptions. The real fix (.order("id")) must make BOTH page
+    // requests read from the same, single ascending order, so this always
+    // comes back 1000 regardless of how many times the fake server's own
+    // "calls" counter has incremented - the production code must not be
+    // able to get this right only on an odd/even number of calls.
+    expect(result).toBe(1000);
+    expect(order).toHaveBeenCalledWith("id");
   });
 });
 
