@@ -257,6 +257,20 @@ export async function registrationsAskedFor(supabase: SupabaseClient): Promise<A
           .from("tender_requirements")
           .select("position_code, position_description, tenders!inner(id, contract_no, title, status, closing_date)")
           .or("closing_date.is.null,closing_date.gte.now", { referencedTable: "tenders" })
+          // .order("id") - standing QA/robustness review, Finding 550: this
+          // read had no `.order()` at all before `.range()`, the same
+          // "stable pagination tie-breaker" gap Finding 548 already fixed
+          // for send-founder-digest.ts's own fetchAllRows() calls. With no
+          // ORDER BY, Postgres/PostgREST make no promise that two separate
+          // paginated requests return rows in the same relative order -
+          // past 1000 real `tender_requirements` rows (confirmed live
+          // elsewhere in this same file's own header comment: "a dozen+
+          // discovery scrapers that already return 268-292 rows EACH from
+          // a single buyer"), a row past the page boundary can be silently
+          // skipped, dropping that tender's own "asks for X registration"
+          // label with no error - `tender_requirements.id` is this table's
+          // own primary key, always available as a tie-breaker.
+          .order("id")
           .range(from, to),
       20_000,
     ),
@@ -267,6 +281,9 @@ export async function registrationsAskedFor(supabase: SupabaseClient): Promise<A
           .select("id, contract_no, title, closing_date, document_requirements")
           .or("closing_date.is.null,closing_date.gte.now")
           .not("document_requirements->person_registrations", "is", null)
+          // Same Finding 550 fix as the tender_requirements read above -
+          // `tenders.id` is this table's own primary key.
+          .order("id")
           .range(from, to),
       20_000,
     ),
