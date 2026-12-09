@@ -21,7 +21,7 @@ type Resp = { data: unknown; error: null };
 
 function makeChain(resp: Resp, calls: { method: string; args: unknown[] }[]) {
   const chain: Record<string, unknown> = {};
-  for (const m of ["select", "eq", "or", "not"]) {
+  for (const m of ["select", "eq", "or", "not", "order"]) {
     chain[m] = (...args: unknown[]) => {
       calls.push({ method: m, args });
       return chain;
@@ -110,5 +110,64 @@ describe("registrationsAskedFor", () => {
     );
     const askedFor = await registrationsAskedFor(supabase);
     expect(askedFor.PSIRA).toEqual(["NODATE-1"]);
+  });
+
+  it("without a stable order, a real tender's registration demand can be silently dropped across the page boundary - Finding 550", async () => {
+    // Real incident this guards against: both reads in registrationsAskedFor()
+    // paginate via fetchAllRows() but sent no `.order()` at all before
+    // `.range()` - the same gap Finding 548 found and fixed for
+    // send-founder-digest.ts's own fetchAllRows() calls. Without an ORDER
+    // BY, Postgres/PostgREST make no promise that two separate paginated
+    // requests return rows in the same relative order.
+    //
+    // Modelled here with a 1005-row `tenders` table (ids 0-1004) that
+    // returns the SAME rows in ascending id order on odd calls and
+    // descending order on even calls - UNLESS the query actually sends
+    // `.order("id")`, in which case it (correctly) pins to one
+    // deterministic order. Ids 0-4 each name "SACAP" (so a duplicate of
+    // them changes nothing - add() already de-dupes by label); id 1000
+    // alone names "PSIRA", a registration demand that exists ONLY past the
+    // real page boundary and would be silently missed if that tail is
+    // never actually fetched.
+    const TOTAL = 1005;
+    const row = (id: number) => ({
+      id: `t${id}`,
+      contract_no: `REF-${id}`,
+      title: null,
+      closing_date: null,
+      document_requirements: { person_registrations: [{ body: id === 1000 ? "PSIRA" : "SACAP" }] },
+    });
+    const ascending = Array.from({ length: TOTAL }, (_, id) => row(id));
+    const descending = [...ascending].reverse();
+    let calls = 0;
+    let orderRequested = false;
+    const tendersChain: Record<string, unknown> = {};
+    for (const m of ["select", "or", "not"]) {
+      tendersChain[m] = () => tendersChain;
+    }
+    tendersChain.order = (col: string) => {
+      orderRequested = col === "id";
+      return tendersChain;
+    };
+    tendersChain.range = (from: number, to: number) => {
+      calls += 1;
+      const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+      return { then: (resolve: (r: Resp) => void) => resolve({ data: ordered.slice(from, to + 1), error: null }) };
+    };
+    const supabase = {
+      from: (table: string) => {
+        if (table === "tender_requirements") return makeChain({ data: [], error: null }, []);
+        if (table === "tenders") return tendersChain;
+        throw new Error(`unexpected table in test: ${table}`);
+      },
+    } as unknown as Parameters<typeof registrationsAskedFor>[0];
+
+    const askedFor = await registrationsAskedFor(supabase);
+
+    // The real fix (.order("id")) must make BOTH page requests read from
+    // the same, single ascending order, so tender id 1000's own PSIRA
+    // demand is always recovered regardless of how many times the fake
+    // server's own "calls" counter has incremented.
+    expect(askedFor.PSIRA).toEqual(["REF-1000"]);
   });
 });
