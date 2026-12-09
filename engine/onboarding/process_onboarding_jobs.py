@@ -59,11 +59,36 @@ def supabase_request_all(url, service_key, path):
     """GET every page of `path` past PostgREST's own db-max-rows cap - same
     limit=&offset= loop as company_profiles.RestClient.select() / the sibling
     bridges' Supabase.select()/SupabaseRest.select()/supabase_request_all()
-    (Findings 252/253)."""
+    (Findings 252/253).
+
+    QA pass, 2026-12-09 (Finding 547): this loop had no stable tie-breaker at
+    all - not even the baseline fallback Findings 511/513/514/515/516 already
+    added to every sibling helper. Its two real callers are both reachable:
+    `fail_stale_uploads()` reads with no `order=` whatsoever (undefined
+    ordering across separate paged queries, the worst case this bug class
+    describes); `poll_once()` reads with `order=created_at.asc` on
+    `onboarding_uploads.created_at`, a column with NO uniqueness guarantee -
+    `onboarding_uploads` is written by one real caller, `document-scan/
+    actions.ts`'s own `supabase.from("onboarding_uploads").insert(rows)`, a
+    SINGLE multi-row INSERT for a whole bulk-upload batch (confirmed by
+    reading the table's own migration 0063 comment: "One row per file in a
+    bulk onboarding upload"), so `created_at`'s `timestamptz not null
+    default now()` gives every row in one batch the IDENTICAL value - a
+    batch past `PAGE` (1000) rows with a tie spanning the page boundary can
+    skip or duplicate a row. `,id.asc` is now appended to the caller's own
+    order (or `order=id.asc` used alone when none is given), the identical
+    fix PR #349 (Finding 511) already applied to this function's own
+    sibling, `watch_deadlines.supabase_request()`."""
     sep = "&" if "?" in path else "?"
+    if "order=" in path:
+        head, _, query = path.partition("?")
+        parts = [p + ",id.asc" if p.startswith("order=") else p for p in query.split("&")]
+        base = f"{head}?{'&'.join(parts)}"
+    else:
+        base = f"{path}{sep}order=id.asc"
     out, offset = [], 0
     while True:
-        page = supabase_request(url, service_key, "GET", f"{path}{sep}limit={PAGE}&offset={offset}")
+        page = supabase_request(url, service_key, "GET", f"{base}&limit={PAGE}&offset={offset}")
         out += page
         if len(page) < PAGE:
             return out

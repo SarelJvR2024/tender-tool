@@ -615,6 +615,60 @@ def test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap():
           [r["id"] for r in got] == list(range(2500)), [r["id"] for r in got[:3]] + ["..."])
 
 
+def test_supabase_request_all_has_a_stable_tie_breaker_on_a_non_unique_order():
+    print("supabase_request_all(): Finding 547 - a caller's own order=created_at.asc (onboarding_uploads."
+          "created_at has no uniqueness guarantee - a single bulk-upload batch insert gives every row in it "
+          "the identical timestamp, migration 0063's own comment) must get a stable ,id.asc tie-breaker "
+          "appended, the same fix PR #349/Finding 511 already applied to this function's own sibling, "
+          "watch_deadlines.supabase_request() - without it, two rows tied at the real page boundary can come "
+          "back in a different relative order on each paged request and get skipped or duplicated.")
+    # 3 rows tie at "T" (ids 10/11/12); the fake server's own relative order
+    # for that tie flips between calls UNLESS the request's own order= ends
+    # in ",id.asc" - the exact TiedServer shape this codebase already uses
+    # to prove this bug class (engine/discovery/test_company_profiles.py).
+    rows = {10: "T", 11: "T", 12: "T", 13: "U"}
+    tie_orders = [[10, 11, 12], [12, 10, 11]]
+    calls = [0]
+
+    def fake_req(url, key, method, path, body=None):
+        qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+        limit = int(qs["limit"][0]) if "limit" in qs else 10**9
+        offset = int(qs["offset"][0]) if "offset" in qs else 0
+        order = qs.get("order", [""])[0]
+        ordered = [10, 11, 12, 13] if order.endswith(",id.asc") else tie_orders[calls[0] % 2] + [13]
+        calls[0] += 1
+        return [{"id": i, "created_at": rows[i]} for i in ordered[offset:offset + min(limit, 1000)]] if method == "GET" else []
+
+    original_req, original_page = poj.supabase_request, poj.PAGE
+    poj.supabase_request = fake_req
+    poj.PAGE = 2  # force a page boundary to fall inside the 3-row tie
+    try:
+        got = poj.supabase_request_all("https://example.test", "k",
+                                       "onboarding_uploads?status=eq.classification_requested&select=*&order=created_at.asc")
+    finally:
+        poj.supabase_request, poj.PAGE = original_req, original_page
+    ids = [r["id"] for r in got]
+    check("every real row is returned exactly once, none skipped or duplicated across the page boundary",
+          sorted(ids) == [10, 11, 12, 13], f"got ids {ids}")
+
+
+def test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all():
+    print("supabase_request_all(): Finding 547 - fail_stale_uploads() reads with no order= at all; "
+          "the same stable id.asc fallback other sibling helpers already use must be added here too.")
+
+    def fake_req(url, key, method, path, body=None):
+        qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+        check("order=id.asc was added even though the caller supplied none", qs.get("order") == ["id.asc"], path)
+        return []
+
+    original = poj.supabase_request
+    poj.supabase_request = fake_req
+    try:
+        poj.supabase_request_all("https://example.test", "k", "onboarding_uploads?status=eq.classifying&select=id")
+    finally:
+        poj.supabase_request = original
+
+
 def main():
     test_legit_double_dot_filename_is_not_rejected_by_the_guard()
     test_real_traversal_via_dotdot_segment_is_still_rejected()
@@ -634,6 +688,8 @@ def main():
     test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
+    test_supabase_request_all_has_a_stable_tie_breaker_on_a_non_unique_order()
+    test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
