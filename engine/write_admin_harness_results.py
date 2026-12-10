@@ -104,9 +104,29 @@ def run_key_parts(run_key):
 
 
 def summary_for(run_key, store_dir):
+    # Finding (standing QA/robustness review, SANRAL pack rotation):
+    # admin_harness.py writes this same baseline file with a direct
+    # json.dump(sig, open(path, "w")) - no write-to-temp-then-rename, so a
+    # run killed mid-write (SIGKILL, OOM, a CI job cancelled) leaves a
+    # truncated, invalid-JSON file on disk. build_rows() used to call this
+    # with no guard at all: ONE run's corrupted baseline raised
+    # JSONDecodeError straight out of build_rows()'s own loop, losing every
+    # OTHER run's row too - not just the corrupted one - the identical
+    # "no per-item isolation" shape Finding 549/555 already fixed elsewhere
+    # in this codebase. Confirmed real by reproducing it directly: a
+    # 2-company result with one company's baseline file truncated mid-write
+    # crashed build_rows() entirely, losing the other company's clean row
+    # too. A corrupted baseline now degrades exactly like a missing one
+    # (summary: {}) - the row itself still gets written (status/details are
+    # independent of this file), just without last-run's own counts/sig.
     baseline_path = os.path.join(store_dir, f"{run_key}.json")
     if os.path.exists(baseline_path):
-        return json.load(open(baseline_path))
+        try:
+            return json.load(open(baseline_path))
+        except (json.JSONDecodeError, OSError) as e:
+            print(f"  WARNING {run_key}: baseline file unreadable ({type(e).__name__}: {e}) - "
+                  "treating as no prior summary, not crashing the whole batch")
+            return {}
     return {}
 
 

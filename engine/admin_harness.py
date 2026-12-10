@@ -102,12 +102,32 @@ def summarize(entries):
 
 
 def compare_to_baseline(store_dir, run_key, sig):
-    """Shared first-seen / match / flag rule. Returns ("clean"|"flagged", message)."""
+    """Shared first-seen / match / flag rule. Returns ("clean"|"flagged", message).
+
+    Finding 557 (standing QA/robustness review, SANRAL pack rotation): this
+    baseline file is written a few lines above (and by main()'s own inline
+    duplicate of this same logic) with a direct json.dump(sig, open(path,
+    "w")) - no write-to-temp-then-rename - so a run killed mid-write
+    (SIGKILL, OOM, a cancelled CI job) leaves a truncated, invalid-JSON file
+    on disk. Confirmed real by reproducing it directly: a corrupted
+    baseline raised JSONDecodeError straight out of this function with no
+    guard at all - run_pack_checks()'s own try/except only wraps
+    harness_pack.run_pack_one(), not this call, so one corrupted baseline
+    crashed the WHOLE pack-check loop, losing every OTHER test company/
+    tender's own clean result too. A corrupted baseline now re-stores a
+    fresh one and reports "clean", the same honest "treat it like a first
+    run" rule the missing-file branch above already uses - just flagged in
+    its own message so this isn't silently indistinguishable from a
+    genuine first run."""
     baseline_path = f"{store_dir}/{run_key}.json"
     if not os.path.exists(baseline_path):
         json.dump(sig, open(baseline_path, "w"), indent=2)
         return "clean", "first run, baseline stored"
-    baseline = json.load(open(baseline_path))
+    try:
+        baseline = json.load(open(baseline_path))
+    except (json.JSONDecodeError, OSError) as e:
+        json.dump(sig, open(baseline_path, "w"), indent=2)
+        return "clean", f"baseline file was corrupted ({type(e).__name__}) - re-stored fresh, not compared"
     if baseline == sig:
         return "clean", "matches baseline"
     changes = []
@@ -185,7 +205,20 @@ def main(store_dir=DEFAULT_STORE, reset=False, pack=False, pack_tenders=None):
                 clean.append((run_key, f"first run, baseline stored - {counts}"))
                 continue
 
-            baseline = json.load(open(baseline_path))
+            # Finding 557: same corrupted-baseline guard as
+            # compare_to_baseline() above (this loop keeps its own inline
+            # duplicate of that same first-seen/match/flag logic) - a run
+            # killed mid-write can leave a truncated, invalid-JSON baseline
+            # on disk, which otherwise crashes this read with no isolation
+            # at all, losing every OTHER test company/tender in this same
+            # pass too (this try/except above only wraps run_one()).
+            try:
+                baseline = json.load(open(baseline_path))
+            except (json.JSONDecodeError, OSError) as e:
+                json.dump({"counts": counts, "sig": sig}, open(baseline_path, "w"), indent=2)
+                clean.append((run_key, f"baseline file was corrupted ({type(e).__name__}) - "
+                                       f"re-stored fresh, not compared - {counts}"))
+                continue
             if baseline["sig"] != sig:
                 changed_fields = []
                 for status in ("confirmed", "assumed_default", "missing"):
