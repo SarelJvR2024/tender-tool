@@ -98,11 +98,35 @@ def supabase_request_all(url, service_key, path):
     """GET every page of `path` past PostgREST's own db-max-rows cap - same
     limit=&offset= loop as company_profiles.RestClient.select() / the sibling
     bridges' Supabase.select()/SupabaseRest.select()/supabase_request_all()
-    (Findings 252/253)."""
-    sep = "&" if "?" in path else "?"
+    (Findings 252/253). Finding 553: always appends an id.asc tie-breaker
+    (onto the caller's own order, or alone if none was given) - without one,
+    two paginated requests across a tied page boundary can see the tied rows
+    in a different relative order and silently skip/duplicate one, the same
+    gap already fixed in watch_deadlines.py (511), company_profiles.py (513),
+    process_pack_jobs.py (514), process_general_jobs.py (515),
+    process_cv_jobs.py (516) and process_onboarding_jobs.py (547) - this
+    file's own local redefinition of the same helper (see this function's
+    own module-level comment above for why it is defined separately rather
+    than imported) had never been swept for this exact gap before. Both real
+    callers (cv_uploads, migration 0008) are reachable: fail_stale_uploads()'s
+    own read sends no order= at all - the worst case this bug class
+    describes, since with no ORDER BY Postgres makes no promise the two
+    separate paginated requests see the same relative row order at all, tie
+    or no tie; poll_once()'s own `order=created_at.asc` read is on a column
+    with no uniqueness guarantee (every real writer - app/app/people/
+    actions.ts, app/app/my-cv/actions.ts, app/app/company/document-scan/
+    actions.ts - inserts one row at a time, so a genuine tie needs two
+    concurrent uploads landing in the identical microsecond rather than one
+    guaranteed batch, but `created_at`'s own default is `now()`, not a
+    sequence, so nothing rules it out as the table grows)."""
+    if "order=" in path:
+        head, _, query = path.partition("?")
+        path = head + "?" + "&".join(p + ",id.asc" if p.startswith("order=") else p for p in query.split("&"))
+    else:
+        path = f"{path}{'&' if '?' in path else '?'}order=id.asc"
     out, offset = [], 0
     while True:
-        page = supabase_request(url, service_key, "GET", f"{path}{sep}limit={PAGE}&offset={offset}")
+        page = supabase_request(url, service_key, "GET", f"{path}&limit={PAGE}&offset={offset}")
         out += page
         if len(page) < PAGE:
             return out
