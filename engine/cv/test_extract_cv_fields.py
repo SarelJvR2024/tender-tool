@@ -839,6 +839,84 @@ def test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap():
           "rows come back in order, nothing dropped or duplicated across pages")
 
 
+def test_supabase_request_all_paging_is_stable_even_when_the_callers_own_order_column_has_ties():
+    """supabase_request_all() took the caller's own raw path string, order=
+    included, straight through with no tie-breaker of its own - same gap
+    already fixed in Findings 511/513/514/515/516/547, each its own
+    independent helper in a different engine area, never checked before for
+    THIS sibling file's own local redefinition. This file's own real read,
+    poll_once()'s `supabase_request_all(url, key, "cv_uploads?status=eq.
+    extraction_requested&mode=eq.ai_extract&select=*&order=created_at.asc")`,
+    is on a column with no uniqueness guarantee - cv_uploads.created_at
+    defaults to now() (migration 0008), and every real writer inserts one
+    row at a time, so a genuine tie needs two uploads landing in the
+    identical microsecond rather than a guaranteed batch, but nothing rules
+    it out as the table grows. The existing pagination test above never
+    modelled a tie at all (its fake rows are already unique by id regardless
+    of order), so it could not have caught this - same root cause as every
+    sibling Finding's own test gap."""
+    print("supabase_request_all(): paging stays stable even when the caller's own order column has ties (Finding 553)")
+
+    class TiedServer:
+        """3 rows share created_at 'D' (ids 1/2/3), 2 share 'E' (ids 4/5)."""
+        ROWS = {1: "D", 2: "D", 3: "D", 4: "E", 5: "E"}
+        TIE_ORDERS = [[1, 2, 3], [3, 1, 2]]
+
+        def __init__(self):
+            self.calls = 0
+
+        def req(self, url, key, method, path, body=None):
+            qs = path.split("?", 1)[1] if "?" in path else ""
+            params = dict(urllib.parse.parse_qsl(qs))
+            offset, limit = int(params.get("offset", 0)), int(params.get("limit", 1000))
+            order = params.get("order", "")
+            if order.endswith(",id.asc"):
+                ordered = [1, 2, 3, 4, 5]  # a real secondary key makes this deterministic every time
+            else:
+                ordered = self.TIE_ORDERS[self.calls % 2] + [4, 5]
+            self.calls += 1
+            return [{"id": i, "created_at": self.ROWS[i]} for i in ordered[offset:offset + limit]]
+
+    server = TiedServer()
+    original, original_page = x.supabase_request, x.PAGE
+    x.supabase_request = server.req
+    x.PAGE = 2
+    try:
+        rows = x.supabase_request_all("https://example.test", "k",
+                                      "cv_uploads?status=eq.extraction_requested&mode=eq.ai_extract&select=*&order=created_at.asc")
+    finally:
+        x.supabase_request, x.PAGE = original, original_page
+    ids = [r["id"] for r in rows]
+    check(sorted(set(ids)) == [1, 2, 3, 4, 5] and len(ids) == len(set(ids)),
+          f"every real row is returned exactly once, none skipped or duplicated across the page boundary (got ids {ids})")
+
+
+def test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all():
+    """fail_stale_uploads()'s own real read sends no order= at all - the
+    worst case this bug class describes, since with no ORDER BY Postgres
+    makes no promise the two separate paginated requests see the same
+    relative row order at all, tie or no tie. Confirms the fallback branch
+    (order=id.asc added alone, not appended to an existing order=) fires."""
+    print("supabase_request_all(): adds a tie-breaker even when the caller's own real query has no order= at all (Finding 553)")
+    seen_orders = []
+
+    def fake_req(url, key, method, path, body=None):
+        qs = path.split("?", 1)[1] if "?" in path else ""
+        params = dict(urllib.parse.parse_qsl(qs))
+        seen_orders.append(params.get("order"))
+        offset, limit = int(params.get("offset", 0)), int(params.get("limit", 1000))
+        return [{"id": i} for i in range(3)][offset:offset + limit]
+
+    original = x.supabase_request
+    x.supabase_request = fake_req
+    try:
+        x.supabase_request_all("https://example.test", "k", "cv_uploads?status=eq.extracting&select=id,company_id,extraction_claimed_at")
+    finally:
+        x.supabase_request = original
+    check(seen_orders == ["id.asc"],
+          f"order=id.asc is added even though fail_stale_uploads()'s own real query names none (got {seen_orders})")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="cv_extract_test_")
     try:
@@ -855,6 +933,8 @@ def main():
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
         test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
+        test_supabase_request_all_paging_is_stable_even_when_the_callers_own_order_column_has_ties()
+        test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print(f"\n{'ALL PASSED' if not FAILS else f'{len(FAILS)} FAILED'}")
