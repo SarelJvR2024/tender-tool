@@ -59,8 +59,24 @@ def _extract_description_links(description):
     """(documents, plain_text) - any <a href=...> link(s) embedded in a
     cidb description, pulled out as real documents, with the markup
     stripped from the text so what's shown to a bidder is the real
-    sentence, not literal HTML."""
-    if not description or "<" not in description:
+    sentence, not literal HTML.
+
+    Finding (standing QA/robustness review, discovery rotation): `row.get(
+    "description")` from this JSON feed is not reliably a string - a
+    non-empty, non-string value (e.g. an int) is truthy, so the old `not
+    description` guard let it through to `"<" not in description`, which
+    raises TypeError on anything not a string/iterable-of-chars. Confirmed
+    real by reproducing it directly: a single such row anywhere in the feed
+    crashed fetch_releases() entirely, losing every OTHER, perfectly good
+    open tender too - the same "malformed JSON value from an external feed"
+    bug class Finding 546 found for etenders_national.py's own category
+    field. Coerced defensively before the HTML check, same as every other
+    raw feed field already routed through sh.clean()."""
+    if not description:
+        return [], description
+    if not isinstance(description, str):
+        description = str(description)
+    if "<" not in description:
         return [], description
     docs = []
     for m in _DESC_LINK_RE.finditer(description):
@@ -75,6 +91,15 @@ def fetch_feed():
     return sh.http_json(FEED_URL, timeout=60)
 
 
+def _realstatus(row):
+    """row["realstatus"] as a lowercase string - never a raw, possibly
+    non-string value. Same Finding as _extract_description_links() above:
+    a non-string, truthy realstatus (confirmed reachable - the field is
+    free-form on this feed) used to reach `.lower()` directly and raise
+    AttributeError, crashing the whole batch."""
+    return (sh.clean(row.get("realstatus")) or "").lower()
+
+
 def normalize(row):
     desc_docs, plain_description = _extract_description_links(row.get("description"))
     advert = row.get("tender_advert_file")
@@ -83,6 +108,7 @@ def normalize(row):
     if briefing_doc:
         docs.append({"title": "Briefing document", "url": briefing_doc})
     docs += [d for d in desc_docs if d["url"] not in {x["url"] for x in docs}]
+    realstatus = _realstatus(row)
     return sh.release(
         ocid=f"cidb-tenders:{row.get('tender_ID')}",
         contract_number=sh.clean(row.get("bid_number")),
@@ -92,16 +118,31 @@ def normalize(row):
         documents=docs,
         source=SOURCE, source_id=str(row.get("tender_ID")),
         source_url=BASE + "/cidb-tenders/current-tenders/",
-        status="advertised" if (row.get("realstatus") or "").lower() == "open" else (row.get("realstatus") or "").lower() or None,
+        status="advertised" if realstatus == "open" else (realstatus or None),
         published_date=sh.iso_sast(row.get("tender_advert_date_time")),
         modified_date=sh.iso_sast(row.get("tender_awards_date_time")),
     )
 
 
 def fetch_releases(log=print):
+    # Finding (standing QA/robustness review, discovery rotation): this
+    # used to be a single unguarded list comprehension - no per-row
+    # isolation at all, the same architecturally-missing-resilience gap
+    # Finding 549 fixed for eskom_bulletin.py's own fetch_releases(). One
+    # row failing to normalize (confirmed real above - a non-string
+    # description/realstatus) lost every OTHER already-processed row too,
+    # not just the bad one. Each row is now isolated in its own try/except,
+    # logging and continuing, matching this package's established pattern.
     data = fetch_feed()
     rows = data.get("tm_tenders") or []
-    out = [normalize(r) for r in rows if (r.get("realstatus") or "").lower() == "open"]
+    out = []
+    for r in rows:
+        try:
+            if _realstatus(r) != "open":
+                continue
+            out.append(normalize(r))
+        except Exception as e:
+            log(f"  WARNING: cidb tender {r.get('tender_ID')} failed to normalize: {e}")
     log(f"  cidb tenders: {len(out)} open of {len(rows)} listed ({data.get('tender_count')} reported by the feed)")
     return out
 
