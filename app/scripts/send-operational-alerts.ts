@@ -155,7 +155,15 @@ export async function runPrintCutoff(supabase: SupabaseService, appUrl: string, 
         .select("id, tender_id, company_id, pipeline_stage, submission_type, estimated_print_hours, estimated_transit_hours, dispatch_status, tenders(id, contract_no, description, closing_date)")
         .eq("submission_type", "physical_box");
       if (opts.scopeCompanyId) query = query.eq("company_id", opts.scopeCompanyId);
-      return query.range(from, to);
+      // .order("id") - standing QA/robustness review, Finding 554: this read
+      // had no .order() at all before .range(), the same "stable pagination
+      // tie-breaker" gap Finding 548/550 already fixed for
+      // send-founder-digest.ts's/personCredentials.ts's own fetchAllRows()
+      // calls. With no ORDER BY, Postgres/PostgREST make no promise that two
+      // separate paginated requests return rows in the same relative order -
+      // tender_packs.id is this table's own primary key, always available
+      // as a tie-breaker.
+      return query.order("id").range(from, to);
     },
     20_000,
   );
@@ -231,6 +239,10 @@ export async function runBriefingReminders(supabase: SupabaseService, appUrl: st
         .from("tenders")
         .select("id, contract_no, description, briefing_date, briefing_time, tender_packs!inner(company_id, pipeline_stage)")
         .not("briefing_date", "is", null)
+        // Same Finding 554 fix as runPrintCutoff() above - tenders.id is
+        // this table's own primary key, already confirmed to hold tens of
+        // thousands of rows (lib/supabasePaging.ts's own header comment).
+        .order("id")
         .range(from, to),
     20_000,
   );
@@ -262,6 +274,9 @@ export async function runBriefingReminders(supabase: SupabaseService, appUrl: st
           .select("tender_id, first_seen_at, changes")
           .in("tender_id", tenderIds)
           .not("changes->briefing", "is", null)
+          // Same Finding 554 fix as above - tender_watched_documents.id is
+          // this table's own primary key.
+          .order("id")
           .range(from, to),
       20_000,
     );
@@ -325,7 +340,9 @@ export async function runClarificationWindow(supabase: SupabaseService, appUrl: 
         .eq("kind", "clarification")
         .not("due_date", "is", null);
       if (opts.scopeCompanyId) query = query.eq("company_id", opts.scopeCompanyId);
-      return query.range(from, to);
+      // Same Finding 554 fix as runPrintCutoff()/runBriefingReminders()
+      // above - tender_tasks.id is this table's own primary key.
+      return query.order("id").range(from, to);
     },
     20_000,
   );
