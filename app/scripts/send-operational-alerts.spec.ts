@@ -215,6 +215,73 @@ describe("runBriefingReminders", () => {
     expect(result.candidates).toBe(1);
     expect(supabase.calls.some((c) => c.name === "record_operational_alert_sent")).toBe(true);
   });
+
+  it("without a stable order, a real tender's own briefing reminder can be silently dropped across the page boundary - Finding 554", async () => {
+    // Real incident this guards against: all 4 fetchAllRows()-paginated
+    // reads in this file (tender_packs here via runPrintCutoff, this
+    // `tenders` read and the tender_watched_documents cancellation check
+    // below, plus tender_tasks in runClarificationWindow) sent no
+    // `.order()` at all before `.range()` - the same "stable pagination
+    // tie-breaker" gap Finding 548 fixed for send-founder-digest.ts and
+    // Finding 550 fixed for personCredentials.ts. With no ORDER BY,
+    // Postgres/PostgREST make no promise that two separate paginated
+    // requests return rows in the same relative order.
+    //
+    // Modelled here with a 1005-row `tenders` table (ids 0-1004) that
+    // returns the SAME rows in ascending id order on odd calls and
+    // descending order on even calls - UNLESS the query actually sends
+    // `.order("id")`, in which case it (correctly) pins to one
+    // deterministic order. Every row except id 1000 has a briefing_date
+    // far in the future (never a candidate, pure filler so the table is
+    // genuinely past the 1000-row page boundary); id 1000 alone has a
+    // briefing_date 5 days out - a real due reminder that exists ONLY past
+    // the real first page and would be silently missed if that tail is
+    // never actually fetched in the same order both page requests expect.
+    const TOTAL = 1005;
+    const row = (id: number) => ({
+      id: `tender-${id}`,
+      contract_no: `REF-${id}`,
+      description: "Rehab",
+      briefing_date: id === 1000 ? daysFromToday(5) : daysFromToday(999),
+      briefing_time: "10:00",
+      tender_packs: [{ company_id: `company-${id}`, pipeline_stage: "assessing" }],
+    });
+    const ascending = Array.from({ length: TOTAL }, (_, id) => row(id));
+    const descending = [...ascending].reverse();
+    let calls = 0;
+    let orderRequested = false;
+    const tendersChain: Record<string, unknown> = {};
+    for (const m of ["select", "not"]) {
+      tendersChain[m] = () => tendersChain;
+    }
+    tendersChain.order = (col: string) => {
+      orderRequested = col === "id";
+      return tendersChain;
+    };
+    tendersChain.range = (from: number, to: number) => {
+      calls += 1;
+      const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+      return Promise.resolve({ data: ordered.slice(from, to + 1), error: null });
+    };
+    const supabase = mockSupabase({
+      fromResponses: { tender_watched_documents: [] },
+      rpcResponses: {
+        company_notification_recipients: { data: [{ email: "bids@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null },
+        record_operational_alert_sent: { data: true, error: null },
+      },
+    });
+    const realFrom = supabase.from;
+    supabase.from = ((table: string) => (table === "tenders" ? tendersChain : realFrom(table))) as typeof supabase.from;
+
+    const result = await runBriefingReminders(supabase as never, "https://app.example", baseOpts, []);
+
+    // The real fix (.order("id")) must make BOTH page requests read from
+    // the same, single ascending order, so tender id 1000's own 5-day
+    // briefing reminder is always recovered regardless of how many times
+    // the fake server's own "calls" counter has incremented.
+    expect(result.candidates).toBe(1);
+    expect(result.sent).toBe(1);
+  });
 });
 
 describe("runClarificationWindow", () => {
