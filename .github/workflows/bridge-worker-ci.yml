@@ -230,6 +230,37 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 engine/general/general_harness.py --no-pack --store "$RUNNER_TEMP/general-harness"
 
+      # Standing QA/robustness review, Finding 552: engine/admin_harness.py
+      # (Spec item 30) is general_harness.py's own named SANRAL-side sibling
+      # - the identical first-seen/baseline-diff pattern, run against the
+      # real SANRAL docx/A-Forms templates and test companies - but it was
+      # never wired into any CI workflow at all (confirmed by grepping
+      # every .github/workflows/*.yml file for "admin_harness": zero hits,
+      # unlike general_harness.py, which at least HAD a step here before
+      # Finding 551 fixed its own separate ephemeral-store gap). A SANRAL
+      # template or filler-script regression this harness exists to catch
+      # has never once been caught automatically, for this repo's entire
+      # history. Confirmed it runs clean, standalone, no live Supabase or
+      # LibreOffice needed (the default mode below; --pack is the opt-in,
+      # LibreOffice-needing deeper check, left as a manual-only check, same
+      # as general_harness.py's own --no-pack/full-pack split): ~21s real
+      # time, exit 0, 42 (test company x tender) combinations. Wired in with
+      # the identical actions/cache pattern Finding 551 already established
+      # for general_harness.py's own baseline store, under its own separate
+      # cache key so the two harnesses' baselines never collide.
+      - name: Restore admin-harness baselines (cache, Finding 552)
+        if: ${{ !cancelled() }}
+        uses: actions/cache@v4
+        with:
+          path: .ci-cache/admin-harness
+          key: admin-harness-baselines-${{ github.run_id }}
+          restore-keys: |
+            admin-harness-baselines-
+
+      - name: SANRAL engine - admin harness (docx/A-Forms templates x test companies)
+        if: ${{ !cancelled() }}
+        run: python3 engine/admin_harness.py --store ".ci-cache/admin-harness"
+
       - name: Discovery fan-out - same tender scored per company (real sample PDFs)
         if: ${{ !cancelled() }}
         run: python3 engine/discovery/test_discovery_fanout.py
