@@ -571,6 +571,64 @@ def test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap():
           [r["id"] for r in got] == list(range(2500)), [r["id"] for r in got[:3]] + ["..."])
 
 
+def test_supabase_request_all_paging_is_stable_even_when_the_callers_own_order_column_has_ties():
+    # Finding 556: poll_once()'s own read orders by requested_at.asc - a
+    # column with no uniqueness guarantee. Without an id.asc tie-breaker
+    # appended, two separate paginated requests make no promise of
+    # returning tied rows in the same relative order, so a real job can be
+    # silently skipped or duplicated at a page boundary. Modelled with
+    # x.PAGE monkeypatched down to 2: 3 rows tied at requested_at="D" (ids
+    # 1/2/3) plus 2 more tied at "E" (ids 4/5) - a real 5-job backlog where
+    # two different companies' requests landed in the same second.
+    rows = [{"id": i, "requested_at": t} for i, t in [(1, "D"), (2, "D"), (3, "D"), (4, "E"), (5, "E")]]
+    ascending = sorted(rows, key=lambda r: (r["requested_at"], r["id"]))
+    descending = list(reversed(ascending))
+    calls = []
+
+    def tied_req(url, key, method, path, body=None):
+        qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+        offset = int(qs.get("offset", ["0"])[0])
+        limit = int(qs.get("limit", ["1000"])[0])
+        calls.append(1)
+        order_requested = qs.get("order", [""])[0] == "requested_at.asc,id.asc"
+        # A legal "no stable ORDER BY" response: without the real id.asc
+        # tie-breaker, Postgres/PostgREST make no promise that two separate
+        # paginated requests return tied rows in the same relative order -
+        # modelled here by alternating ascending/descending per call.
+        ordered = ascending if order_requested else (ascending if len(calls) % 2 == 1 else descending)
+        return ordered[offset:offset + limit]
+
+    original_req, original_page = pnj.supabase_request, pnj.PAGE
+    pnj.supabase_request = tied_req
+    pnj.PAGE = 2
+    try:
+        got = pnj.supabase_request_all("https://example.test", "k",
+                                        "narrative_documents?status=eq.requested&select=*&order=requested_at.asc")
+    finally:
+        pnj.supabase_request, pnj.PAGE = original_req, original_page
+    check("every row is recovered, none silently skipped across the page boundary",
+          sorted(r["id"] for r in got) == [1, 2, 3, 4, 5], sorted(r["id"] for r in got))
+
+
+def test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all():
+    # Finding 556: fail_stale_jobs()'s own stuck-job read sends no order= at
+    # all - the worst case of the same gap.
+    seen_paths = []
+
+    def spy(url, key, method, path, body=None):
+        seen_paths.append(path)
+        return []
+
+    original = pnj.supabase_request
+    pnj.supabase_request = spy
+    try:
+        pnj.supabase_request_all("https://example.test", "k", "narrative_documents?status=eq.generating&select=*")
+    finally:
+        pnj.supabase_request = original
+    check("order=id.asc is sent even when the caller gave no order at all",
+          "order=id.asc" in seen_paths[0], seen_paths[0])
+
+
 def main():
     test_load_key_people_computes_years_experience_from_graduation_date()
     test_load_key_people_handles_missing_graduation_date()
@@ -589,6 +647,8 @@ def main():
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
+    test_supabase_request_all_paging_is_stable_even_when_the_callers_own_order_column_has_ties()
+    test_supabase_request_all_adds_a_tie_breaker_even_with_no_caller_order_at_all()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

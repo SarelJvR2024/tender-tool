@@ -86,7 +86,27 @@ PAGE = 1000  # PostgREST's own db-max-rows cap on a response with no explicit
 def supabase_request_all(url, service_key, path):
     """GET every page of `path` past PostgREST's own db-max-rows cap - same
     limit=&offset= loop as company_profiles.RestClient.select() / the
-    sibling bridges' Supabase.select()/SupabaseRest.select() (Finding 252)."""
+    sibling bridges' Supabase.select()/SupabaseRest.select() (Finding 252).
+
+    Finding 556 (standing QA/robustness review, worker/job-queue rotation):
+    always appends an id.asc tie-breaker (onto the caller's own order, or
+    alone if none was given) - the eighth independent Python-side instance
+    of the "stable pagination tie-breaker" gap this session kept finding
+    (511/513/514/515/516/547/553). Without one, two separate paginated
+    requests make no promise of returning rows in the same relative order,
+    so a row can be silently skipped or duplicated at a page boundary. Both
+    real callers are reachable: fail_stale_jobs()'s own stuck-job read
+    (narrative_documents?status=eq.generating) sends no order= at all;
+    poll_once()'s own order=requested_at.asc read is on a column with no
+    uniqueness guarantee - narrative-actions.ts inserts one row at a time,
+    so a genuine tie needs two concurrent requests landing in the identical
+    microsecond, but requested_at's own default is now(), not a sequence,
+    so nothing rules it out as the table grows."""
+    if "order=" in path:
+        head, _, query = path.partition("?")
+        path = head + "?" + "&".join(p + ",id.asc" if p.startswith("order=") else p for p in query.split("&"))
+    else:
+        path = f"{path}{'&' if '?' in path else '?'}order=id.asc"
     sep = "&" if "?" in path else "?"
     out, offset = [], 0
     while True:
