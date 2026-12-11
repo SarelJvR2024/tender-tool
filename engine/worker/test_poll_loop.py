@@ -237,6 +237,41 @@ def test_fake_supabase_honours_order_requested_at_asc():
         fake.stop()
 
 
+def test_fake_supabase_honours_limit_and_offset():
+    # Finding 561 (worker/job-queue rotation, 2026-12-11): fake_supabase.py
+    # used to silently drop `limit=`/`offset=` entirely (the same shape every
+    # supabase_request_all()-style helper's PAGE=1000 pagination loop sends)
+    # and always return EVERY matching row on every request - worse than the
+    # order= gap this file was already fixed for (2026-11-09), since that one
+    # only ever returned the WRONG rows; this one made the caller's own
+    # "len(page) < PAGE means no more pages" loop never terminate, hanging
+    # forever the moment >=1000 rows were seeded. A direct, bounded repro
+    # (timeout 8s) confirmed the real hang before this fix; this test proves
+    # the fix instead, with a real timeout of its own so a regression here
+    # fails loudly rather than hanging the whole suite.
+    import process_cv_jobs
+    fake = FakeSupabase().start()
+    try:
+        for i in range(1005):
+            fake.insert("generated_cvs", job(f"j{i}", requested_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z"))
+        done = {}
+
+        def run():
+            done["rows"] = process_cv_jobs.supabase_request_all(
+                fake.url, "fake-key", "generated_cvs?status=eq.requested&select=*&order=requested_at.asc")
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(timeout=8)
+        assert not t.is_alive(), "supabase_request_all() through FakeSupabase did not terminate within 8s"
+        rows = done["rows"]
+        assert len(rows) == 1005, len(rows)
+        assert sorted({r["id"] for r in rows}) == sorted(f"j{i}" for i in range(1005)), "duplicated or missing rows"
+        assert [r["id"] for r in rows[:2]] == ["j0", "j1"], [r["id"] for r in rows[:2]]
+        print("PASS fake_supabase honours limit=/offset=: 1005 rows paginated in full, no hang, no duplicates")
+    finally:
+        fake.stop()
+
+
 def test_runner_drives_bridges_and_stops_on_sigterm():
     fake = FakeSupabase().start()
     try:
@@ -454,6 +489,7 @@ if __name__ == "__main__":
     test_max_runtime_uses_an_injectable_clock_not_the_real_one()
     test_claim_is_atomic()
     test_fake_supabase_honours_order_requested_at_asc()
+    test_fake_supabase_honours_limit_and_offset()
     test_cv_bridge_loop_end_to_end()
     test_runner_drives_bridges_and_stops_on_sigterm()
     test_script_flag_is_additive()

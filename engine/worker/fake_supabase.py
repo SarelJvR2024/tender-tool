@@ -37,6 +37,33 @@ def _parse_filters(query):
 IS_NULL = object()
 
 
+def _parse_range(query):
+    """(limit, offset) from PostgREST's own `limit=`/`offset=` query params -
+    the pagination shape every supabase_request_all()-style helper in this
+    project sends (`limit=1000&offset=N`, PAGE=1000) to page past PostgREST's
+    own db-max-rows response cap. Found 2026-12-11 (worker/job-queue
+    rotation): this fake server used to silently drop both params entirely
+    (treated the same as any other unrecognised filter value - _parse_filters()
+    only ever recognises `eq.`/`is.null`, so a bare "1000"/"0" value matched
+    neither and was dropped with no error) and always returned EVERY matching
+    row on every single request, regardless of what page was asked for - a
+    real, demonstrable divergence from real PostgREST that doesn't just
+    silently pass (unlike the `order=` gap this same file was already fixed
+    for, 2026-11-09): confirmed directly, seeding 1005 rows and calling
+    process_cv_jobs.supabase_request_all() through this fake server hung
+    forever, not just returned the wrong thing. The caller's own pagination
+    loop keeps requesting the next page while `len(page) >= PAGE`; since this
+    fake always returned the SAME full 1005-row set regardless of `offset`,
+    that condition never went false, so the loop never terminated - a real
+    trap for the next test that seeds >=1000 rows to verify a sibling
+    bridge's own stable-pagination-tie-breaker fix (the exact test shape this
+    whole rotation has been writing all window) through this shared fake."""
+    qs = urllib.parse.parse_qs(query)
+    limit = qs.get("limit")
+    offset = qs.get("offset")
+    return (int(limit[0]) if limit else None), (int(offset[0]) if offset else 0)
+
+
 def _parse_order(query):
     """("col.asc"/"col.desc"/bare "col") -> (column, reverse) or None - PostgREST's
     own `order=` syntax, the one piece of it process_cv_jobs.py's own queue reads
@@ -116,6 +143,8 @@ class FakeSupabase:
                 if order:
                     col, reverse = order
                     rows.sort(key=lambda r: (r.get(col) is None, r.get(col)), reverse=reverse)
+                limit, offset = _parse_range(parsed.query)
+                rows = rows[offset:offset + limit] if limit is not None else rows[offset:]
                 self._send(200, rows)
 
             def do_PATCH(self):
