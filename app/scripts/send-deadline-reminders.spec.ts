@@ -9,7 +9,7 @@
 // a different claim RPC name, which is why that pass's grep for
 // claim_notification callers never found this one.
 import { describe, expect, it, vi } from "vitest";
-import { processDeadlineReminderCandidates, filterCancelledTenders } from "./send-deadline-reminders.ts";
+import { processDeadlineReminderCandidates, filterCancelledTenders, fetchDeadlineTenderRows } from "./send-deadline-reminders.ts";
 import { POSTGREST_PAGE_SIZE } from "../lib/supabasePaging.ts";
 import type { DeadlineReminderCandidate } from "../lib/deadlineReminders.ts";
 
@@ -102,6 +102,7 @@ describe("filterCancelledTenders", () => {
       select: () => builder,
       eq: () => builder,
       in: () => builder,
+      order: () => builder,
       range: (from: number, to: number) => Promise.resolve({ data: Array.isArray(data) ? data.slice(from, to + 1) : data, error }),
       then: (resolve: (v: { data: unknown; error: unknown }) => unknown, reject?: (e: unknown) => unknown) =>
         Promise.resolve({ data: capped, error }).then(resolve, reject),
@@ -156,5 +157,96 @@ describe("filterCancelledTenders", () => {
 
     expect(result).toEqual([]);
     expect(from).not.toHaveBeenCalled();
+  });
+
+  it("without a stable order, a real cancellation notice can be silently missed across the page boundary - Finding 558", async () => {
+    // Real incident this guards against: this read had no .order() at all
+    // before .range() - the same "stable pagination tie-breaker" gap
+    // Finding 548/550/554 already fixed for this script's own siblings.
+    // Modelled here with a 1005-row tender_watched_documents table (ids
+    // 0-1004) that returns the SAME rows in ascending id order on odd
+    // calls and descending order on even calls - UNLESS the query actually
+    // sends .order("id"), in which case it (correctly) pins to one
+    // deterministic order. Only id 1000 (past the real page boundary)
+    // names a real cancellation for "tender-1000".
+    const TOTAL = 1005;
+    const row = (id: number) => ({ tender_id: `tender-${id}`, kind: id === 1000 ? "cancellation" : "addendum" });
+    const ascending = Array.from({ length: TOTAL }, (_, id) => row(id));
+    const descending = [...ascending].reverse();
+    let calls = 0;
+    let orderRequested = false;
+    const docsChain: Record<string, unknown> = {};
+    for (const m of ["select", "in", "eq"]) {
+      docsChain[m] = () => docsChain;
+    }
+    docsChain.order = (col: string) => {
+      orderRequested = col === "id";
+      return docsChain;
+    };
+    docsChain.range = (from: number, to: number) => {
+      calls += 1;
+      const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+      return Promise.resolve({ data: ordered.slice(from, to + 1), error: null });
+    };
+    const supabase = { from: () => docsChain } as unknown as { from: () => typeof docsChain };
+    const candidates = [candidate({ tender: { ...candidate().tender, id: "tender-1000" } })];
+
+    const result = await filterCancelledTenders(supabase as never, candidates);
+
+    // The real fix (.order("id")) must make BOTH page requests read from
+    // the same, single ascending order, so tender-1000's own cancellation
+    // notice is always recovered regardless of how many times the fake
+    // server's own "calls" counter has incremented.
+    expect(result).toEqual([]);
+  });
+});
+
+describe("fetchDeadlineTenderRows", () => {
+  /** Thenable, chainable .from() builder modelling a legal "no stable
+   * ORDER BY" response - alternates ascending/descending order across
+   * calls unless the real query sends .order("id"). */
+  function makeTiedBuilder(ascending: { id: string }[]) {
+    const descending = [...ascending].reverse();
+    let calls = 0;
+    let orderRequested = false;
+    const builder: Record<string, unknown> = {};
+    for (const m of ["select", "not"]) {
+      builder[m] = () => builder;
+    }
+    builder.order = (col: string) => {
+      orderRequested = col === "id";
+      return builder;
+    };
+    builder.range = (from: number, to: number) => {
+      calls += 1;
+      const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+      return Promise.resolve({ data: ordered.slice(from, to + 1), error: null });
+    };
+    return builder;
+  }
+
+  it("without a stable order, a real tender can be silently skipped across the page boundary - Finding 558", async () => {
+    // Real incident this guards against: this read had no .order() at all
+    // before .range() either. Modelled with a 1005-row tenders table
+    // (ids 0-1004) - every row except id 1000 is filler with no real
+    // tender_packs join, so it's never a reminder candidate; id 1000
+    // alone (past the real page boundary) carries a real tender_packs row.
+    const TOTAL = 1005;
+    const rows = Array.from({ length: TOTAL }, (_, id) => ({
+      id: `tender-${id}`,
+      contract_no: `REF-${id}`,
+      description: "Upgrade",
+      closing_date: "2026-11-10T11:00:00+02:00",
+      tender_packs: id === 1000 ? [{ company_id: "company-1", pipeline_stage: "assessing" }] : [],
+    }));
+    const builder = makeTiedBuilder(rows);
+    const supabase = { from: () => builder } as unknown as { from: () => typeof builder };
+
+    const { rows: got, error } = await fetchDeadlineTenderRows(supabase as never);
+
+    expect(error).toBeNull();
+    // The real fix (.order("id")) must make BOTH page requests read from
+    // the same, single ascending order, so tender-1000's own row survives.
+    expect(got?.some((r) => r.id === "tender-1000")).toBe(true);
   });
 });
