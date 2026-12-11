@@ -220,6 +220,39 @@ def positions_on_setup(xlsm):
     return {p + 1: str(wb.cached("SETUP", f"{n2col(2 + p)}6") or "").strip() for p in range(20)}
 
 
+def _produce_authority_letter(profile, forms_out, signatory, tender, rfp_number, letter_log, logo_path, llm):
+    """Isolates fill_authority_letter.produce_letter() so a real, unexpected
+    failure degrades to a warning rather than losing the WHOLE SANRAL pack -
+    build_submission_pack() had no try/except around this call at all,
+    unlike step 4's own financial-print step just above it in the same
+    function ("a print failure must not lose the technical pack"). A real,
+    reachable failure here is not hypothetical: company_documents.produce()
+    raises a RuntimeError when an "uploaded" letter's as-is copy doesn't
+    hash-match the original (its own integrity check), and shutil.copyfile()
+    itself can raise (a TOCTOU race - the company's uploaded file deleted or
+    replaced between produce()'s own os.path.exists() check and the actual
+    copy, a real race against the Company page while a pack build is in
+    flight; disk pressure; a permissions error on an existing destination
+    from an earlier failed run). Every OTHER failure mode this function
+    already anticipates (no document set up, the source file genuinely
+    missing) already returns a clean status dict, never an exception - only
+    these unexpected ones reached all the way out, uncaught, to whichever
+    caller invoked build_submission_pack(), losing every section already
+    built (technical pack, financial pack, A-Forms/returnables) for the sake
+    of one optional, supplementary letter. QA pass, 2026-12-11 (SANRAL pack
+    rotation) - found by noticing step 4's own try/except establishes this
+    exact discipline, then checking whether every other optional step in
+    this same function actually follows it."""
+    try:
+        return fill_authority_letter.produce_letter(
+            profile, os.path.join(forms_out, "company_documents"), signatory, tender, rfp_number, letter_log,
+            logo_path=logo_path, llm=llm)
+    except Exception as e:
+        return {"status": "failed", "path": None, "method": None,
+                "reason": f"Authority letter: could not be produced ({type(e).__name__}: {e}) - write/attach it "
+                          "by hand before submitting; the rest of the pack is unaffected."}
+
+
 def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tender, work_dir,
                           financial_tpl=None, financial_hours_capture=None, logo_path=None,
                           vault_docs=None, cv_docs=None, fingerprint_store=None, subcontracting_plan=None):
@@ -399,10 +432,10 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
     rfp_number = (f"SANRAL {nra_ref} / Contract {contract_no}" if nra_ref and contract_no
                   else (f"Contract {contract_no}" if contract_no else None))
     letter_log = ProvenanceLog("company_documents.py")
-    letter = fill_authority_letter.produce_letter(
-        profile, os.path.join(forms_out, "company_documents"), signatory,
+    letter = _produce_authority_letter(
+        profile, forms_out, signatory,
         {"contract_no": contract_no, "nra_reference": nra_ref, "description": description, "closing_date": closing},
-        rfp_number, letter_log, logo_path=logo_path, llm=company_documents.default_llm_client())
+        rfp_number, letter_log, logo_path, company_documents.default_llm_client())
     if letter["status"] in ("not_set_up", "failed"):
         warnings.append(letter["reason"])
     elif letter["method"] == "verbatim":

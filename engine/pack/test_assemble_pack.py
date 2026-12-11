@@ -181,11 +181,62 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_authority_letter_failure_does_not_lose_the_whole_pack():
+    print("_produce_authority_letter(): an unexpected failure (TOCTOU race, copy error, SHA mismatch) "
+          "degrades to a warning, not an exception that would lose the whole pack build")
+    # Finding 562 (standing QA/robustness review, SANRAL pack rotation):
+    # build_submission_pack()'s own call into fill_authority_letter.produce_letter()
+    # had no try/except at all, unlike step 4's own financial-print step
+    # just above it in the same function ("a print failure must not lose
+    # the technical pack") - a real, reachable failure in produce() (a
+    # TOCTOU race on a deleted/replaced upload, a disk-full copy, the
+    # as-is-copy SHA-mismatch integrity check it raises on itself) would
+    # have crashed the WHOLE pack build, losing the already-built technical
+    # pack, financial pack and A-Forms/returnables for the sake of one
+    # optional letter. _produce_authority_letter() isolates it.
+    real_produce_letter = ap.fill_authority_letter.produce_letter
+
+    def boom(*a, **kw):
+        raise RuntimeError("Letter of authority to sign: the as-is copy differs from the upload")
+    ap.fill_authority_letter.produce_letter = boom
+    try:
+        result = ap._produce_authority_letter(
+            {"key_people": [{"name": "J Smith"}]}, "/tmp/does-not-matter", {"name": "J Smith"},
+            {"contract_no": "N.007-030-2026/1F"}, "Contract N.007-030-2026/1F",
+            ap.ProvenanceLog("test"), None, None)
+        check("a real production failure is caught, not left to raise out of this function",
+              True)
+        check("the result degrades to a clean 'failed' status dict (the same shape callers already handle)",
+              result["status"] == "failed", result)
+        check("the reason names the real failure so a human can act on it, without losing the rest of the pack",
+              "RuntimeError" in (result.get("reason") or "") and "as-is copy differs" in (result.get("reason") or ""),
+              result.get("reason"))
+    except Exception as e:
+        check("a real production failure is caught, not left to raise out of this function", False, f"{type(e).__name__}: {e}")
+    finally:
+        ap.fill_authority_letter.produce_letter = real_produce_letter
+
+    # Happy path still passes straight through, unaffected by the new wrapper.
+    def ok(*a, **kw):
+        return {"status": "generated", "path": "/tmp/letter.docx", "reason": None, "method": "fields"}
+    ap.fill_authority_letter.produce_letter = ok
+    try:
+        result = ap._produce_authority_letter(
+            {"key_people": [{"name": "J Smith"}]}, "/tmp/does-not-matter", {"name": "J Smith"},
+            {"contract_no": "N.007-030-2026/1F"}, "Contract N.007-030-2026/1F",
+            ap.ProvenanceLog("test"), None, None)
+        check("a genuinely successful production still passes the real result straight through",
+              result == {"status": "generated", "path": "/tmp/letter.docx", "reason": None, "method": "fields"}, result)
+    finally:
+        ap.fill_authority_letter.produce_letter = real_produce_letter
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_authority_letter_failure_does_not_lose_the_whole_pack()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
