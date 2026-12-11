@@ -198,6 +198,44 @@ function projectNumberTokens(clientAndNumber: string): string[] {
     .filter((n) => !BARE_YEAR.test(n));
 }
 
+/**
+ * Warning text when a CV extraction's own proposed.projects/other_registrations
+ * would be PERMANENTLY, silently lost if the self-service My CV page's own
+ * review card is saved as-is, or null when there is nothing to lose.
+ *
+ * Finding 563 (standing QA/robustness review, CV/intake rotation): my-cv/
+ * actions.ts's applyMyCvExtraction() calls apply_my_cv_extraction_checked()
+ * (migration 0123), which - by this page's own documented, deliberate design
+ * ("no project-adding step... projects stay something an owner/admin/member
+ * adds on the full People page") - writes only the ticked PERSON fields and
+ * unconditionally flips the row's review_status to 'applied'. But BOTH real
+ * screens that ever read a cv_extraction_results row (this self-service
+ * page, and people/[id]/page.tsx's own admin query) filter on
+ * `review_status = 'pending_review'` - confirmed by reading both queries
+ * directly. The moment this page's own primary, intended action runs (an
+ * employee ticking and saving their own fields - not a rare or misused
+ * path), the SAME row's proposed.projects (real project/experience entries
+ * the AI found in that person's own CV) and proposed.other_registrations
+ * become unreachable FOREVER on every screen, including the one the header
+ * comment's own claim ("projects stay something... adds on the full People
+ * page") assumes will still get a chance at them. No admin is ever told
+ * there was more to review; nothing errors; the data is simply gone.
+ *
+ * Fix (contained): warn the employee, in the one UI that can still prevent
+ * the loss, BEFORE they click "Save ticked fields" - not a change to the
+ * page's own deliberate "my-cv never adds projects" scope, which stays a
+ * product decision for Sarel, not something a QA pass unilaterally expands.
+ */
+export function selfServiceExtractionLossWarning(proposal: Partial<Pick<Proposal, "projects" | "other_registrations">>): string | null {
+  const projectCount = proposal.projects?.length ?? 0;
+  const otherCount = proposal.other_registrations?.length ?? 0;
+  if (projectCount === 0 && otherCount === 0) return null;
+  const parts: string[] = [];
+  if (projectCount > 0) parts.push(`${projectCount} project${projectCount === 1 ? "" : "s"}`);
+  if (otherCount > 0) parts.push(`${otherCount} other registration${otherCount === 1 ? "" : "s"}`);
+  return `Your CV also lists ${parts.join(" and ")} this page can't add - saving here discards ${parts.length > 1 || projectCount > 1 || otherCount > 1 ? "them" : "it"} for good. Ask an admin to add ${parts.length > 1 || projectCount > 1 || otherCount > 1 ? "them" : "it"} on your People page BEFORE you save here, or upload this CV there instead.`;
+}
+
 export function looksLikeExistingProject(clientAndNumber: string, existing: string[]): boolean {
   const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
   const whole = squash(clientAndNumber);

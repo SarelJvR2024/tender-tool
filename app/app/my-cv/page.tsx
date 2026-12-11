@@ -2,7 +2,7 @@ import { createClient } from "@/lib/supabase/server";
 import { AppShell } from "../_components/AppShell";
 import { ConfirmSubmitButton } from "../_components/ConfirmSubmitButton";
 import { saveMyDetails, uploadMyCv, applyMyCvExtraction, discardMyCvExtraction } from "./actions";
-import { ECSA_LEVELS, EXTRACTED_PERSON_FIELDS, needsSelectFallbackOption, personFieldDefaultTick, QUALIFICATION_LEVELS } from "@/lib/cvExtraction";
+import { ECSA_LEVELS, EXTRACTED_PERSON_FIELDS, needsSelectFallbackOption, personFieldDefaultTick, QUALIFICATION_LEVELS, selfServiceExtractionLossWarning, type Proposal } from "@/lib/cvExtraction";
 
 export const instant = false;
 
@@ -211,7 +211,8 @@ export default async function MyCvPage({ searchParams }: { searchParams: Promise
         </Card>
 
         {(extractions ?? []).map((ex) => {
-          const proposal = (ex.proposed as { person?: Record<string, { value: string | null; evidence: string | null; verified: boolean; warnings: string[] }> }).person ?? {};
+          const extractionProposed = ex.proposed as Partial<Proposal>;
+          const proposal = extractionProposed.person ?? {};
           // Finding 431: was a hand-typed subset of 10 keys, out of step with
           // lib/cvExtraction.ts's own canonical EXTRACTED_PERSON_FIELDS (17) -
           // see actions.ts applyMyCvExtraction()'s own header for the full
@@ -219,6 +220,16 @@ export default async function MyCvPage({ searchParams }: { searchParams: Promise
           // every field a checkbox is offered for here is one the action will
           // actually save.
           const fields = EXTRACTED_PERSON_FIELDS.filter((f) => proposal[f.key]);
+          // Finding 563: applyMyCvExtraction() only ever writes the ticked
+          // PERSON fields below (this page's own deliberate "no project-
+          // adding step" scope) and unconditionally marks the whole row
+          // applied, which the admin People page's own review card ALSO
+          // gates on review_status = 'pending_review' - so any proposed
+          // projects/other registrations this same CV named become
+          // unreachable on every screen the instant this form is saved, not
+          // just "left for an admin" as this page's actions.ts header claims.
+          // Warn before that point of no return rather than silently losing it.
+          const lossWarning = selfServiceExtractionLossWarning(extractionProposed);
           return (
             <Card key={ex.id} title="Review your AI-extracted CV">
               <p className="mb-2 text-[11.5px] text-muted-foreground">
@@ -226,6 +237,9 @@ export default async function MyCvPage({ searchParams }: { searchParams: Promise
                 marked <strong className="text-warning">check this</strong> starts UNTICKED - AI couldn&apos;t confirm it, or
                 saving it would replace what&apos;s on file - look at it before ticking it yourself.
               </p>
+              {lossWarning && (
+                <p className="mb-2 rounded-lg bg-warning/10 px-2.5 py-1.5 text-[11.5px] text-warning">{lossWarning}</p>
+              )}
               <form action={applyMyCvExtraction}>
                 <input type="hidden" name="extraction_id" value={ex.id} />
                 {fields.map((f) => {
