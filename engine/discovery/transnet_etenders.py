@@ -81,11 +81,23 @@ def briefing(row):
     return {"date": when, "compulsory": compulsory, "venue": (details or "")[:300] or None}
 
 
+def _status(row):
+    """row["tenderStatus"] as a lowercase string - never a raw, possibly
+    non-string value. Finding, standing QA/robustness review, discovery
+    rotation: a non-string, truthy tenderStatus (confirmed reachable - this
+    is free-form JSON from Transnet's own feed, the same "malformed value
+    from an external feed" class Finding 546/555 already found for sibling
+    readers' own category/realstatus fields) used to reach `.lower()`
+    directly and raise AttributeError, crashing the whole batch."""
+    return (sh.clean(row.get("tenderStatus")) or "").lower()
+
+
 def normalize(row, docs=None):
     inst = (row.get("nameOfInstitution") or "").strip()
     desc = sh.clean(row.get("descriptionOfTender"))
     name = sh.clean(row.get("nameOfTender"))
     title = desc or name  # nameOfTender is often a short internal code ("BT1TRIMRFPWR2 Orchard")
+    status = _status(row)
     return sh.release(
         ocid=f"transnet-etenders:{row.get('rowKey')}",
         contract_number=sh.clean(row.get("tenderNumber")),
@@ -98,7 +110,7 @@ def normalize(row, docs=None):
         documents=docs or [],
         source=SOURCE, source_id=str(row.get("rowKey")),
         source_url=DETAIL_URL.format(key=row.get("rowKey")),
-        status="advertised" if (row.get("tenderStatus") or "").lower() == "open" else (row.get("tenderStatus") or "").lower() or None,
+        status="advertised" if status == "open" else (status or None),
         province=sh.clean(row.get("locationOfService")),
         tender_type=sh.clean(row.get("tenderType")),
         briefing=briefing(row),
@@ -107,6 +119,14 @@ def normalize(row, docs=None):
 
 
 def fetch_releases(with_documents=True, log=print):
+    # Finding, standing QA/robustness review, discovery rotation: this used
+    # to be a single unguarded append inside the loop - no per-row
+    # isolation at all, the same architecturally-missing-resilience gap
+    # Finding 549/556 fixed for sibling readers' own fetch_releases(). One
+    # row failing to normalize (confirmed real above - a non-string
+    # tenderStatus) lost every OTHER already-processed row too, not just
+    # the bad one. Each row is now isolated in its own try/except, logging
+    # and continuing, matching this package's established pattern.
     rows = fetch_list()
     out = []
     for r in rows:
@@ -117,7 +137,10 @@ def fetch_releases(with_documents=True, log=print):
             except Exception as e:
                 log(f"  WARNING: Transnet documents for {r.get('tenderNumber')} failed: {e}")
             time.sleep(PAUSE_S)
-        out.append(normalize(r, docs))
+        try:
+            out.append(normalize(r, docs))
+        except Exception as e:
+            log(f"  WARNING: Transnet tender {r.get('tenderNumber')} failed to normalize: {e}")
     log(f"  Transnet eTenders: {len(out)} open tenders")
     return out
 
