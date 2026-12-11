@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { looksLikeExistingProject, needsSelectFallbackOption, personFieldDefaultTick, type ProposedValue } from "./cvExtraction";
+import { looksLikeExistingProject, needsSelectFallbackOption, personFieldDefaultTick, selfServiceExtractionLossWarning, type ProposedValue } from "./cvExtraction";
 
 function pv(value: string | null, verified: boolean, warnings: string[] = []): ProposedValue {
   return { value, evidence: null, verified, warnings };
@@ -124,5 +124,51 @@ describe("looksLikeExistingProject", () => {
     const existing = ["SANRAL N1-234/2019 Upgrade of N1 Western Bypass"];
     const proposed = "Joburg Water Contract 1234 Reservoir Upgrade";
     expect(looksLikeExistingProject(proposed, existing)).toBe(false);
+  });
+});
+
+// Finding 563 (standing QA/robustness review, CV/intake rotation):
+// applyMyCvExtraction() (my-cv/actions.ts) only ever writes the ticked
+// PERSON fields and unconditionally flips the whole cv_extraction_results
+// row to review_status='applied' (migration 0123) - but BOTH real screens
+// that ever read such a row (my-cv/page.tsx itself, and people/[id]/page.tsx's
+// admin query) filter on review_status='pending_review'. The instant this
+// page's own primary, intended action runs, any proposal.projects/
+// other_registrations the same CV named become unreachable on every screen,
+// forever, with no warning to anyone - directly contradicting this page's
+// own actions.ts header comment ("projects stay something an owner/admin/
+// member adds on the full People page"). This function is the contained fix:
+// warn before the point of no return, without changing the page's own
+// deliberate "my-cv never adds projects" scope.
+describe("selfServiceExtractionLossWarning", () => {
+  it("is null when the CV proposed no projects and no other registrations - nothing would be lost", () => {
+    expect(selfServiceExtractionLossWarning({ projects: [], other_registrations: [] })).toBeNull();
+  });
+
+  it("warns, naming the real count, when the CV proposed a project this page can never add", () => {
+    const warning = selfServiceExtractionLossWarning({
+      projects: [{ client_and_number: "SANRAL N1-234/2019", position_held: "Site Agent", value_rm: null, start_date: null, end_date: null, contact_name: null, contact_phone: null, contact_email: null, evidence: "...", verified: true, warnings: [] }],
+      other_registrations: [],
+    });
+    expect(warning).not.toBeNull();
+    expect(warning).toContain("1 project");
+    expect(warning).toContain("People page");
+  });
+
+  it("warns and pluralises correctly for multiple projects and other registrations together", () => {
+    const warning = selfServiceExtractionLossWarning({
+      projects: [
+        { client_and_number: "A", position_held: null, value_rm: null, start_date: null, end_date: null, contact_name: null, contact_phone: null, contact_email: null, evidence: null, verified: true, warnings: [] },
+        { client_and_number: "B", position_held: null, value_rm: null, start_date: null, end_date: null, contact_name: null, contact_phone: null, contact_email: null, evidence: null, verified: true, warnings: [] },
+      ],
+      other_registrations: [{ body: "SACNASP", level: null, number: "123", evidence: "..." }],
+    });
+    expect(warning).toContain("2 projects");
+    expect(warning).toContain("1 other registration");
+    expect(warning).toContain("them");
+  });
+
+  it("is null when the proposal carries no projects/other_registrations keys at all (an older or minimal shape)", () => {
+    expect(selfServiceExtractionLossWarning({})).toBeNull();
   });
 });
