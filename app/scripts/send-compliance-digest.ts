@@ -192,7 +192,18 @@ export async function allCompanies(supabase: SupabaseClient, scopeCompanyId: str
     (from, to) => {
       let query = supabase.from("companies").select("id, legal_name");
       if (scopeCompanyId) query = query.eq("id", scopeCompanyId);
-      return query.range(from, to);
+      // .order("id") - standing QA/robustness review, compliance/reminders
+      // rotation, Finding 560: this read had no .order() at all before
+      // .range() - the same "stable pagination tie-breaker" gap already
+      // fixed for send-operational-alerts.ts/send-deadline-reminders.ts/etc.
+      // Without a deterministic order, PostgREST's own row order between two
+      // .range() calls is not guaranteed stable (default order is
+      // unspecified and can shift under concurrent writes), so a company
+      // can be skipped or duplicated across pages past the 1000-row cap -
+      // past the 1000th real company, the exact silent-loss failure mode
+      // this same file's own MAX_COMPANY_ROWS/fetchAllRows comment already
+      // documents for the "no pagination at all" version of this bug.
+      return query.order("id").range(from, to);
     },
     MAX_COMPANY_ROWS,
   );

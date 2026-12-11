@@ -49,13 +49,35 @@ function mockSupabase(responses: Record<string, { data: unknown; error: unknown 
   return { rpc, calls } as unknown as { rpc: typeof rpc; calls: RpcCall[] };
 }
 
-/** A `.from("companies").select(...).range(from, to)` chain (with an optional `.eq()` narrowing) whose `.range()` resolves with the real slice it's asked for - real pagination behaviour, not one canned response, so a test using this actually exercises whether a caller ranges through every page or silently stops at the first. */
+/** A `.from("companies").select(...).order(...).range(from, to)` chain (with an optional `.eq()` narrowing) whose `.range()` resolves with the real slice it's asked for - real pagination behaviour, not one canned response, so a test using this actually exercises whether a caller ranges through every page or silently stops at the first. `.order()` is a pass-through no-op here (see `mockTiedCompaniesTable` below for the variant that actually checks it's sent). */
 function mockCompaniesTable(allRows: { id: string; legal_name: string | null }[]) {
   const range = vi.fn(async (from: number, to: number) => ({ data: allRows.slice(from, to + 1), error: null }));
-  const eq = vi.fn(() => ({ range }));
-  const select = vi.fn(() => ({ eq, range }));
+  const order = vi.fn(() => ({ range }));
+  const eq = vi.fn(() => ({ order, range }));
+  const select = vi.fn(() => ({ eq, order, range }));
   const from = vi.fn(() => ({ select }));
   return { client: { from } as unknown as Parameters<typeof allCompanies>[0], range };
+}
+
+/** Thenable-free `.from("companies").select(...).order(...).range(from, to)` chain modelling a legal "no stable ORDER BY" PostgREST response - alternates ascending/descending row order across successive `.range()` calls UNLESS the query actually sends `.order("id")`, in which case it pins to one deterministic order, same technique scripts/send-deadline-reminders.spec.ts's own makeTiedBuilder() uses for Finding 558. */
+function mockTiedCompaniesTable(ascending: { id: string; legal_name: string | null }[]) {
+  const descending = [...ascending].reverse();
+  let calls = 0;
+  let orderRequested = false;
+  const builder: Record<string, unknown> = {
+    select: () => builder,
+    eq: () => builder,
+  };
+  builder.order = (col: string) => {
+    orderRequested = col === "id";
+    return builder;
+  };
+  builder.range = (from: number, to: number) => {
+    calls += 1;
+    const ordered = orderRequested ? ascending : calls % 2 === 1 ? ascending : descending;
+    return Promise.resolve({ data: ordered.slice(from, to + 1), error: null });
+  };
+  return { from: () => builder } as unknown as Parameters<typeof allCompanies>[0];
 }
 
 describe("allCompanies", () => {
@@ -79,6 +101,27 @@ describe("allCompanies", () => {
     const { rows: result, error } = await allCompanies(client, "c1");
     expect(error).toBeNull();
     expect(result).toEqual(rows);
+  });
+
+  it("without a stable order, a real company past the page boundary can be silently dropped - Finding 560", async () => {
+    // Real incident this guards against: this read had no .order() at all
+    // before .range() - the same "stable pagination tie-breaker" gap
+    // Finding 548/550/554/556/558 already fixed for this file's own
+    // siblings. Modelled with a 1005-row companies table (ids c0-c1004) -
+    // only c1000 (past the real 1000-row page boundary) is the one this
+    // test actually looks for.
+    const TOTAL = POSTGREST_PAGE_SIZE + 5;
+    const rows = Array.from({ length: TOTAL }, (_, i) => ({ id: `c${i}`, legal_name: `Company ${i}` }));
+    const client = mockTiedCompaniesTable(rows);
+
+    const { rows: result, error } = await allCompanies(client, null);
+
+    expect(error).toBeNull();
+    // The real fix (.order("id")) must make BOTH page requests read from
+    // the same, single ascending order, so c1000 is always recovered
+    // regardless of how many times the fake server's own alternating
+    // "calls" counter has incremented.
+    expect(result.some((r) => r.id === "c1000")).toBe(true);
   });
 });
 
