@@ -164,6 +164,15 @@ export async function filterCancelledTenders(
         .select("tender_id, kind")
         .in("tender_id", tenderIds)
         .eq("kind", "cancellation")
+        // .order("id") - standing QA/robustness review, notify rotation,
+        // Finding 558: this read had no .order() at all before .range() -
+        // the same "stable pagination tie-breaker" gap Finding 548/550/554
+        // already fixed for this script's own siblings. With no ORDER BY,
+        // Postgres/PostgREST make no promise that two separate paginated
+        // requests return rows in the same relative order -
+        // tender_watched_documents.id is this table's own primary key,
+        // always available as a tie-breaker.
+        .order("id")
         .range(from, to),
     20_000,
   );
@@ -173,6 +182,47 @@ export async function filterCancelledTenders(
   }
   const cancelledTenderIds = tendersWithCancellationNotice(docRows);
   return candidates.filter((c) => !cancelledTenderIds.has(c.tender.id));
+}
+
+/**
+ * Every tender with a closing_date on file, joined to its own tender_packs
+ * (one row per tender per tracking company). Split out from main() so this
+ * read is independently testable with a mocked Supabase client, same reason
+ * processDeadlineReminderCandidates() was split out above.
+ *
+ * Paginated via fetchAllRows(), not a plain `.select()` - this runs under
+ * the SERVICE ROLE key (RLS bypassed entirely) against `tenders`, the
+ * shared/public table fed daily by every discovery scraper (0001: "not
+ * tenant-scoped"), joined has-many to EVERY company's own tender_packs at
+ * once (not one company's worth - deadlineReminderCandidates()'s own doc
+ * comment is explicit that a tender tracked by several companies yields
+ * several rows here). That is exactly the shape that silently hits
+ * PostgREST's 1000-row db-max-rows cap (lib/supabasePaging.ts, confirmed
+ * live 2026-10-23; same bug class as lib/marketPricing.ts PR #111,
+ * lib/discoveryPagination.ts, lib/companyReadinessData.ts) well before any
+ * single company's own data would - it sums EVERY company's tracked
+ * tenders together. Past that cap this script would silently stop sending
+ * "closing in 3 days / 24 hours" reminders for whichever tender/company
+ * pairs sort past row 1000 - a missed bid deadline, not a cosmetic gap.
+ *
+ * .order("id") - standing QA/robustness review, notify rotation, Finding
+ * 558: this read also had no .order() at all before .range() - the same
+ * "stable pagination tie-breaker" gap fixed above for filterCancelledTenders().
+ * tenders.id is this table's own primary key, already confirmed to hold
+ * ~39,536 rows (lib/supabasePaging.ts's own header comment) - not a
+ * hypothetical future-growth risk.
+ */
+export async function fetchDeadlineTenderRows(supabase: SupabaseService) {
+  return fetchAllRows<DeadlineReminderTenderRow>(
+    (from, to) =>
+      supabase
+        .from("tenders")
+        .select("id, contract_no, description, closing_date, tender_packs!inner(company_id, pipeline_stage)")
+        .not("closing_date", "is", null)
+        .order("id")
+        .range(from, to),
+    20_000,
+  );
 }
 
 async function main() {
@@ -199,29 +249,7 @@ async function main() {
 
   const supabase = createClient(url, serviceKey);
 
-  // Paginated via fetchAllRows(), not a plain `.select()` - this runs under
-  // the SERVICE ROLE key (RLS bypassed entirely) against `tenders`, the
-  // shared/public table fed daily by every discovery scraper (0001: "not
-  // tenant-scoped"), joined has-many to EVERY company's own tender_packs at
-  // once (not one company's worth - deadlineReminderCandidates()'s own doc
-  // comment is explicit that a tender tracked by several companies yields
-  // several rows here). That is exactly the shape that silently hits
-  // PostgREST's 1000-row db-max-rows cap (lib/supabasePaging.ts, confirmed
-  // live 2026-10-23; same bug class as lib/marketPricing.ts PR #111,
-  // lib/discoveryPagination.ts, lib/companyReadinessData.ts) well before any
-  // single company's own data would - it sums EVERY company's tracked
-  // tenders together. Past that cap this script would silently stop sending
-  // "closing in 3 days / 24 hours" reminders for whichever tender/company
-  // pairs sort past row 1000 - a missed bid deadline, not a cosmetic gap.
-  const { rows: tenderRows, error: tenderError } = await fetchAllRows<DeadlineReminderTenderRow>(
-    (from, to) =>
-      supabase
-        .from("tenders")
-        .select("id, contract_no, description, closing_date, tender_packs!inner(company_id, pipeline_stage)")
-        .not("closing_date", "is", null)
-        .range(from, to),
-    20_000,
-  );
+  const { rows: tenderRows, error: tenderError } = await fetchDeadlineTenderRows(supabase);
   if (tenderError) {
     console.error("Could not read tenders", tenderError);
     process.exit(1);
