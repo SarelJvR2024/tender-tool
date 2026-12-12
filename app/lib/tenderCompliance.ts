@@ -133,7 +133,24 @@ export function validityAtClosing(
   closingDate: string | null,
   renewSoonDays = RENEW_SOON_DAYS,
 ): { status: "have" | "missing"; expiring: boolean; text: string } {
-  const expLeft = daysUntil(expiry) as number;
+  const expLeft = daysUntil(expiry);
+  // Finding 566 (standing QA/robustness review, compliance/reminders
+  // rotation): this used to force `daysUntil(expiry)`'s real `number | null`
+  // return through `as number`, silently reintroducing the exact bug class
+  // daysUntil()'s own comment already fixed once in the shared helper
+  // itself ("an unreadable date gave NaN... showed a malformed expiry as
+  // 'Current' (green). Unknown instead... never a confident wrong answer.")
+  // - a malformed/unreadable expiry value (a free-text legacy field, a
+  // corrupted write) made `expLeft` genuinely `null` at runtime; every
+  // comparison below then ran against JS's own `null < x` coercion (null
+  // -> 0) instead of raising a type error, which this specific caller's own
+  // cast had suppressed. Confirmed live: with no closing date, or with a
+  // tender closing today (ordinary, not rare - every tender closes "today"
+  // at some point), this returned `{status: "have", expiring: true}` -
+  // reporting a company's SARS TCS PIN/B-BBEE proof/bank letter/PI
+  // insurance/CIDB registration as VALID on the exact day it matters most,
+  // when the real expiry date on file literally can't be read at all.
+  if (expLeft === null) return { status: "missing", expiring: false, text: `expiry date on file (${expiry}) can't be read - fix it on the Company page` };
   const closingLeft = daysUntil(closingDayOf(closingDate)); // calendar day: valid ON the closing day counts
   if (expLeft < 0) return { status: "missing", expiring: false, text: `expired ${fmt(expiry)}` };
   if (closingLeft !== null && expLeft < closingLeft) {
