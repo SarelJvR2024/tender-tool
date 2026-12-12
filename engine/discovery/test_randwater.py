@@ -155,6 +155,73 @@ check("parse_sast: existing US-style format still works (no regression)",
 check("parse_sast: existing Cape Town slash-date format still works (no regression)",
       sh.parse_sast("2026/10/28").isoformat() == "2026-10-28T00:00:00+02:00")
 
+# --- _disambiguate_reused_refs(): the same confirmed-live reused-Ref bug ---
+#     already fixed for dbsa_procurement.py (Ref "RFP185/2026", 2026-11-07),
+#     kouga.py (Ref "235/2026", 2026-11-06) and vaal_central_water.py - this
+#     page can equally reuse the SAME reference number for a genuinely
+#     different, later re-advertisement, with no per-row detail URL and no
+#     published-date field at all to tell the two apart - closing_date is
+#     the best available disambiguator here. Finding 565, discovery
+#     rotation.
+
+row_original = randwater.normalize("RFQ10419311", "23 Oct 2026 16:00", "Supply and Install PH30 and PH120 Cabling")
+row_readvert = randwater.normalize("RFQ10419311", "10 Nov 2026 16:00",
+                                    "RE-ADVERTISED: Supply and Install PH30 and PH120 Cabling (extended closing)")
+check("pre-disambiguation, a reused ref DOES collide to the identical ocid (confirms the bug "
+      "shape is real before asserting the fix)",
+      row_original["ocid"] == row_readvert["ocid"] == "randwater:RFQ10419311")
+
+reused_pair = [row_original, row_readvert]
+randwater._disambiguate_reused_refs(reused_pair)
+check("a reused ref is disambiguated by closing_date, no longer colliding",
+      reused_pair[0]["ocid"] != reused_pair[1]["ocid"] and
+      reused_pair[0]["ocid"] == "randwater:RFQ10419311:2026-10-23T16:00:00+02:00" and
+      reused_pair[1]["ocid"] == "randwater:RFQ10419311:2026-11-10T16:00:00+02:00",
+      [r["ocid"] for r in reused_pair])
+
+single = [randwater.normalize("RFQ999999", "01 January 2027 16:00", "Some other bid")]
+before_ocid = single[0]["ocid"]
+randwater._disambiguate_reused_refs(single)
+check("a non-colliding ref keeps exactly the ocid it always had (no other bid re-triggers "
+      "a 'new tender' alert)",
+      single[0]["ocid"] == before_ocid == "randwater:RFQ999999")
+
+same_closing_pair = [
+    randwater.normalize("RFQ1", "01 January 2027 16:00", "Bid A"),
+    randwater.normalize("RFQ1", "01 January 2027 16:00", "Bid B (re-advert, same closing date)"),
+]
+randwater._disambiguate_reused_refs(same_closing_pair)
+check("...and a same-closing_date collision still falls back to a title hash, never silently merged",
+      same_closing_pair[0]["ocid"] != same_closing_pair[1]["ocid"],
+      [r["ocid"] for r in same_closing_pair])
+
+# fetch_releases() itself must actually call the disambiguator, not just
+# have it available unused. A genuine reused-ref fixture: same ref, a
+# DIFFERENT closing date and title on the second block (a real
+# re-advertisement), not a literal duplicate of the same block.
+REUSED_REF_PAGE = r"""
+<script id="dxss_1">ASPx.createControl(ASPxClientNewsControl,'x','',{'stateObject':{'pageCount':1}});</script>
+<table class="dxhlControl_Office365"><tr><td>
+<div class="dxhlHeader_Office365">RFQ10419311</div>
+<div class="dxhlDate_Office365">CLOSING DATE:  23 Oct 2026 16:00</div>
+<div class="dxhlContent_Office365">Supply and Install PH30 and PH120 Cabling</div>
+</td></tr></table>
+<table class="dxhlControl_Office365"><tr><td>
+<div class="dxhlHeader_Office365">RFQ10419311</div>
+<div class="dxhlDate_Office365">CLOSING DATE:  10 Nov 2026 16:00</div>
+<div class="dxhlContent_Office365">RE-ADVERTISED: Supply and Install PH30 and PH120 Cabling</div>
+</td></tr></table>
+"""
+real_http_get = randwater.sh.http_get
+randwater.sh.http_get = lambda url, timeout=120: REUSED_REF_PAGE.encode()
+try:
+    reused_rels = randwater.fetch_releases(log=lambda *a, **k: None)
+    ocids = [r["ocid"] for r in reused_rels]
+    check("fetch_releases() itself disambiguates a reused ref, not just the helper in isolation",
+          len(ocids) == 2 and len(set(ocids)) == 2, ocids)
+finally:
+    randwater.sh.http_get = real_http_get
+
 if FAILS:
     print(f"\n{len(FAILS)} FAILURE(S): {FAILS}")
     sys.exit(1)

@@ -47,6 +47,7 @@ Usage:
     python3 randwater.py [--out FILE.json]
 """
 import argparse
+import hashlib
 import html
 import json
 import os
@@ -95,6 +96,49 @@ def parse_bids(page):
     return out
 
 
+def _disambiguate_reused_refs(rels):
+    """Rand Water's own "ALL BIDS" listing can reuse the same reference
+    number for a genuinely different, later re-advertisement (a cancelled
+    or extended bid reissued under its own original ref) - the same
+    confirmed-live shape already fixed for three sibling direct-site
+    readers in this exact module family: dbsa_procurement.py's own
+    `_disambiguate_reused_refs()`, kouga.py's, and vaal_central_water.py's.
+
+    Left alone, both rows get the identical ocid ("randwater:<ref>"), and
+    this engine's own per-release scoring/seeding (watch_new_tenders.py's
+    seen-store, seed_supabase_opportunities.py's own (company_id, ocid)
+    upsert) would treat them as the SAME release - a genuine re-advertised
+    bid never gets its own "new tender discovered" alert at all, since its
+    ocid already exists in the seen-store from the earlier bid, and
+    whichever row is written last silently overwrites the other's
+    discovered_opportunities data.
+
+    This page has no stable per-row detail URL (every bid shares LIST_URL
+    as source_url, like dbsa_procurement.py/vaal_central_water.py) and no
+    published/uploaded-date field at all (unlike vaal_central_water.py) -
+    closing_date is the best available disambiguator here, since a
+    re-advertisement is usually re-advertised precisely because its
+    closing date changed; a short hash of the title is the last-resort
+    fallback for the case where even closing_date collides too, so two
+    such rows are never silently merged into one. Only a colliding ocid is
+    touched: every other Rand Water bid keeps exactly the ocid it always
+    had, so this doesn't re-trigger a "new tender" alert for one that was
+    never ambiguous."""
+    by_ocid = {}
+    for r in rels:
+        by_ocid.setdefault(r["ocid"], []).append(r)
+    for base_ocid, group in by_ocid.items():
+        if len(group) < 2:
+            continue
+        seen_suffix = set()
+        for r in group:
+            suffix = r.get("closing_date") or ""
+            if not suffix or suffix in seen_suffix:
+                suffix = hashlib.sha256((r.get("title") or "").encode()).hexdigest()[:10]
+            seen_suffix.add(suffix)
+            r["ocid"] = f"{base_ocid}:{suffix}"
+
+
 def normalize(ref, closing, title):
     return sh.release(
         ocid=f"randwater:{ref}",
@@ -114,6 +158,7 @@ def normalize(ref, closing, title):
 def fetch_releases(log=print):
     page = sh.http_get(LIST_URL, timeout=120).decode("utf-8", errors="replace")
     rels = [normalize(*row) for row in parse_bids(page)]
+    _disambiguate_reused_refs(rels)
     log(f"  Rand Water bids portal: {len(rels)} open bids")
     return rels
 
