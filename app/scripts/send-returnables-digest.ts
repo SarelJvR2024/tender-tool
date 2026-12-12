@@ -107,6 +107,15 @@ export async function filterCancelledTenders(
         .select("tender_id, kind")
         .in("tender_id", tenderIds)
         .eq("kind", "cancellation")
+        // .order("id") - standing QA/robustness review, notify rotation,
+        // Finding 564: this read had no .order() at all before .range() -
+        // the same "stable pagination tie-breaker" gap already fixed for
+        // send-operational-alerts.ts/send-deadline-reminders.ts/
+        // send-compliance-digest.ts. Without a deterministic order, a real
+        // cancellation notice past the page boundary can be silently
+        // missed, same as Finding 558's own identical read on this exact
+        // table.
+        .order("id")
         .range(from, to),
     20_000,
   );
@@ -116,6 +125,31 @@ export async function filterCancelledTenders(
   }
   const cancelledTenderIds = tendersWithCancellationNotice(docRows);
   return candidates.filter((c) => !cancelledTenderIds.has(c.tender.id));
+}
+
+/**
+ * Every tender with a real closing date, across every company at once
+ * (shared/public `tenders`, "not tenant-scoped" per 0001). Split out from
+ * main() purely for testability - same convention
+ * send-deadline-reminders.ts's own fetchDeadlineTenderRows() already uses.
+ */
+export async function fetchReturnablesWindowTenderRows(supabase: SupabaseService) {
+  return fetchAllRows<ReturnablesWindowTenderRow>(
+    (from, to) =>
+      supabase
+        .from("tenders")
+        .select("id, contract_no, description, title, closing_date, family, document_requirements, tender_packs!inner(company_id, pipeline_stage)")
+        .not("closing_date", "is", null)
+        // .order("id") - standing QA/robustness review, notify rotation,
+        // Finding 564: this read also had no .order() at all before
+        // .range() - the same gap as the filterCancelledTenders() read
+        // just above. Without it, a real tender past the page boundary
+        // can be silently dropped from this whole run's missing-
+        // returnables digest.
+        .order("id")
+        .range(from, to),
+    20_000,
+  );
 }
 
 async function main() {
@@ -154,15 +188,7 @@ async function main() {
   // company's data would. Past that cap this script would silently stop
   // sending the returnables-missing nudge for whichever tender/company pairs
   // sort past row 1000.
-  const { rows: tenderRows, error: tenderError } = await fetchAllRows<ReturnablesWindowTenderRow>(
-    (from, to) =>
-      supabase
-        .from("tenders")
-        .select("id, contract_no, description, title, closing_date, family, document_requirements, tender_packs!inner(company_id, pipeline_stage)")
-        .not("closing_date", "is", null)
-        .range(from, to),
-    20_000,
-  );
+  const { rows: tenderRows, error: tenderError } = await fetchReturnablesWindowTenderRows(supabase);
   if (tenderError) {
     console.error("Could not read tenders", tenderError);
     process.exit(1);
