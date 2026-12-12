@@ -67,7 +67,18 @@ const MAX_COMPANY_ROWS = 20_000;
 export async function allCompanies<T extends Record<string, unknown>>(supabase: SupabaseService, columns: string): Promise<{ rows: T[]; error: string | null }> {
   return fetchAllRows<T>(
     (from, to) =>
-      supabase.from("companies").select(columns).eq("is_test_company", false).range(from, to) as unknown as PromiseLike<{
+      // .order("id") - standing QA/robustness review, notify rotation,
+      // Finding 568: this read had no .order() at all before .range() -
+      // the same "stable pagination tie-breaker" gap Findings 554/556/558/
+      // 560/561/564 already fixed for this script's own siblings, one step
+      // worse here since there wasn't even a non-unique order to start
+      // from. fetchAllRows() (lib/supabasePaging.ts) never injects one
+      // itself - two separate PostgREST requests over the same table give
+      // no promise of a consistent relative row order without one, so a
+      // real company sitting right at the page-1000/page-2 boundary can be
+      // silently skipped (or duplicated) between pages, past the 1000th
+      // real (non-test) company on the platform.
+      supabase.from("companies").select(columns).eq("is_test_company", false).order("id").range(from, to) as unknown as PromiseLike<{
         data: T[] | null;
         error: { message: string } | null;
       }>,
@@ -75,9 +86,11 @@ export async function allCompanies<T extends Record<string, unknown>>(supabase: 
   );
 }
 
-async function allTenderPackCompanyIds(supabase: SupabaseService): Promise<{ companyIds: string[]; error: string | null }> {
+export async function allTenderPackCompanyIds(supabase: SupabaseService): Promise<{ companyIds: string[]; error: string | null }> {
+  // .order("id") - same Finding 568 fix as allCompanies() above; this read
+  // had no .order() at all either.
   const { rows, error } = await fetchAllRows<{ company_id: string }>(
-    (from, to) => supabase.from("tender_packs").select("company_id").range(from, to),
+    (from, to) => supabase.from("tender_packs").select("company_id").order("id").range(from, to),
     MAX_TENDER_PACK_ROWS,
   );
   return { companyIds: rows.map((r) => r.company_id), error };
@@ -200,6 +213,13 @@ export async function companySubscriptions(supabase: SupabaseService): Promise<{
         supabase
           .from("company_subscriptions")
           .select("company_id, status, trial_ends_at, companies(legal_name)")
+          // .order("company_id") - same Finding 568 fix as allCompanies()/
+          // allTenderPackCompanyIds() above; this read had no .order() at
+          // all either. company_subscriptions.company_id carries its own
+          // `unique` constraint (migration 0078), so ordering by it alone
+          // is a genuine, unambiguous tie-breaker here - no second column
+          // needed the way the other two reads use "id".
+          .order("company_id")
           .range(from, to) as unknown as PromiseLike<{ data: SubRow[] | null; error: { message: string } | null }>,
       MAX_COMPANY_ROWS,
     ),
