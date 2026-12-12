@@ -14,7 +14,7 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { minimumRequirementFor, SANRAL_MIN_REQUIREMENTS, sanralConventionalDocumentChecks, type CompanyVault } from "./tenderCompliance.ts";
+import { minimumRequirementFor, SANRAL_MIN_REQUIREMENTS, sanralConventionalDocumentChecks, validityAtClosing, type CompanyVault } from "./tenderCompliance.ts";
 
 test("a position literally naming 'Geologist' resolves to the SACNASP requirement (unchanged by the fix)", () => {
   const req = minimumRequirementFor("DS1", "Design Specialist 1 - Engineering Geologist");
@@ -113,4 +113,39 @@ test("COID letter already expired is still 'missing', not 'expiring' (no regress
   const coid = coidItemFor(daysFromNow(-5), daysFromNow(10));
   assert.equal(coid.status, "missing");
   assert.equal(coid.expiring, false);
+});
+
+// Finding 566 (standing QA/robustness review, compliance/reminders rotation):
+// validityAtClosing() used to force daysUntil(expiry)'s real `number | null`
+// return through `as number` - a malformed/unreadable expiry value made
+// expLeft genuinely `null` at runtime, and every comparison below ran
+// against JS's own `null < x` coercion (null -> 0) instead of the type
+// error the cast had suppressed. Confirmed live: with no closing date, or
+// with a tender closing today, this reported {status: "have", expiring:
+// true} - a company's SARS TCS PIN/B-BBEE proof/bank letter/PI insurance/
+// CIDB registration shown as VALID on the exact day it matters most, when
+// the real value on file can't be read as a date at all.
+test("an unreadable expiry value is reported as 'missing' with no closing date given (used to report 'have')", () => {
+  const result = validityAtClosing("not-a-real-date", null);
+  assert.equal(result.status, "missing");
+  assert.equal(result.expiring, false);
+  assert.match(result.text, /can't be read/i);
+});
+
+test("an unreadable expiry value is reported as 'missing' when the tender closes TODAY - the exact case that used to silently report 'have'", () => {
+  const result = validityAtClosing("not-a-real-date", daysFromNow(0));
+  assert.equal(result.status, "missing");
+  assert.equal(result.expiring, false);
+  assert.match(result.text, /can't be read/i);
+});
+
+test("an unreadable expiry value is reported as 'missing' even with a tender closing well in the future (no regression on the already-safe path)", () => {
+  const result = validityAtClosing("", daysFromNow(60));
+  assert.equal(result.status, "missing");
+});
+
+test("a genuinely valid expiry still works correctly (no regression on the real, parseable-date path)", () => {
+  const result = validityAtClosing(daysFromNow(400), daysFromNow(10));
+  assert.equal(result.status, "have");
+  assert.equal(result.expiring, false);
 });
