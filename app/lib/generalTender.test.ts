@@ -80,3 +80,49 @@ test("CIDB grading on file but no vault copy and no expiry: 'check', unchanged p
   const check = cidbCheckFor(BASE_COMPANY, daysFromNow(10));
   assert.equal(check.vaultLink, true, "with no expiry recorded yet, point the user at the Company page the same way the tax/bbbee/coid siblings do");
 });
+
+// --- "coid" case: Finding 567 ----------------------------------------------
+//
+// coid_letter_of_good_standing_number and coid_letter_of_good_standing_expiry
+// are two independent plain inputs on the Company edit form (EditForm.tsx) -
+// no DB link between them (unlike bank_confirmation_letter_valid_until, a
+// generated column that's genuinely null whenever its own date is). The old
+// gate returned "missing" only when BOTH were absent (`!number && !exp`),
+// unlike every sibling vault case (tax/bbbee), which check the identifying
+// field alone, independent of the expiry - so an expiry on file with no
+// number at all fell through to validityAtClosing() and could read "have".
+
+const COID_RETURNABLE: ManifestReturnable = {
+  key: "coid", label: "COID Letter of Good Standing", vault: "coid", conditional: null,
+  strength: "required", mentions: 1, document: "Tender notice", quote: "Valid COID Letter of Good Standing",
+};
+
+const coidCheckFor = (company: GeneralCompany, closingDate: string) =>
+  checkReturnable(COID_RETURNABLE, company, closingDate, [], null);
+
+test("COID: neither number nor expiry on file is 'missing' (unchanged pre-fix behaviour, no regression)", () => {
+  const check = coidCheckFor(BASE_COMPANY, daysFromNow(10));
+  assert.equal(check.status, "missing");
+  assert.match(check.detail, /no COID letter/i);
+});
+
+test("COID: no registration number on file, but an expiry and a vault copy are - must still be 'missing', not 'have'", () => {
+  const company = { ...BASE_COMPANY, coid_letter_of_good_standing_expiry: daysFromNow(400), coid_letter_document_path: "company-1/vault/coid/letter.pdf" };
+  const check = coidCheckFor(company, daysFromNow(10));
+  assert.equal(check.status, "missing", "no COID number on file at all must never read as a confirmed pass, whatever the expiry/document say");
+  assert.match(check.detail, /no COID letter/i);
+});
+
+test("COID: number on file, no expiry yet: 'check', unchanged pre-fix wording path", () => {
+  const company = { ...BASE_COMPANY, coid_letter_of_good_standing_number: "COID123" };
+  const check = coidCheckFor(company, daysFromNow(10));
+  assert.equal(check.status, "check");
+  assert.match(check.detail, /no expiry date/i);
+});
+
+test("COID: number and a valid future expiry with a vault copy on file: 'have', not expiring (no regression)", () => {
+  const company = { ...BASE_COMPANY, coid_letter_of_good_standing_number: "COID123", coid_letter_of_good_standing_expiry: daysFromNow(400), coid_letter_document_path: "company-1/vault/coid/letter.pdf" };
+  const check = coidCheckFor(company, daysFromNow(10));
+  assert.equal(check.status, "have");
+  assert.equal(check.expiring, false);
+});
