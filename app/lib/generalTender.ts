@@ -249,8 +249,21 @@ export function checkReturnable(
       return { ...base, status: v.status === "have" && !c.bee_proof_document_path ? "check" : v.status, expiring: v.expiring, detail: `Level ${c.bee_level}, ${BEE_PROOF_LABEL[c.bee_proof_type]} ${v.text}.${c.bee_proof_document_path ? "" : " Upload the copy to the vault so it goes into the pack."}`, uploadable: false, vaultLink: !c.bee_proof_document_path };
     }
     case "coid": {
-      const exp = c?.coid_letter_of_good_standing_expiry ?? null;
-      if (!c?.coid_letter_of_good_standing_number && !exp) return { ...base, status: "missing", detail: "No COID Letter of Good Standing on file.", uploadable: false, vaultLink: true };
+      // Finding 567 (this pass): this used to be `if (!number && !exp) return
+      // missing` - both absent required, unlike every sibling vault case
+      // (tax/bbbee below), which gate on the identifying field alone,
+      // independent of the expiry. coid_letter_of_good_standing_number and
+      // coid_letter_of_good_standing_expiry are two independent plain inputs
+      // on the Company edit form (EditForm.tsx) with no DB link between them
+      // (unlike bank_confirmation_letter_valid_until, a generated column) -
+      // so a company that had an expiry (and even a vault document) recorded
+      // without ever having its COID number on file passed this check as
+      // "have"/confirmed, with the detail text never mentioning the missing
+      // number at all. Reproduced directly: number=null, expiry=2099 (valid),
+      // document on file -> returned status "have". Now the number is
+      // checked first and independently, same as every sibling case.
+      if (!c?.coid_letter_of_good_standing_number) return { ...base, status: "missing", detail: "No COID Letter of Good Standing on file.", uploadable: false, vaultLink: true };
+      const exp = c.coid_letter_of_good_standing_expiry ?? null;
       if (!exp) return { ...base, status: "check", detail: "COID letter on file but no expiry date.", uploadable: false, vaultLink: true };
       const v = validityAtClosing(exp, closingDate);
       return { ...base, status: v.status === "have" && !c?.coid_letter_document_path ? "check" : v.status, expiring: v.expiring, detail: `COID letter ${v.text}.${c?.coid_letter_document_path ? "" : " Upload the copy to the vault so it goes into the pack."}`, uploadable: false, vaultLink: !c?.coid_letter_document_path };
