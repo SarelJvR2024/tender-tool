@@ -192,7 +192,29 @@ class SupabaseRest:
                  # unbounded, cross-tenant, growing tables. Finding 252.
 
     def select(self, table, filters=None, order=None):
-        parts = ["select=*"] + self._filters(filters) + ([f"order={order}"] if order else [])
+        # QA pass, 2026-12-13 (worker/job-queue rotation, widened to this
+        # engine's own bridge script per the standing backlog note): this
+        # used to send NO forced tie-breaker at all - `order=` only when a
+        # caller supplied one, and even then just that caller's own column,
+        # with offset/limit paging on top either way. The exact same
+        # "stable pagination tie-breaker" gap Findings 511/513/514/515/516/
+        # 517 already fixed in five other, independent Supabase-REST
+        # helpers across this codebase, never swept to this sixth one. Every
+        # table this method actually reads (confirmed directly against each
+        # one's own migration, not assumed - the mistake Finding 520 found
+        # in this same lineage) has a real `id uuid primary key` column, so
+        # `id.asc` is always a safe, universal tie-breaker here - unlike
+        # company_profiles.py's RestClient, this file needs no
+        # `tie_breaker=None`/custom-column escape hatch. Most reachable
+        # real caller: process_pending()'s own main job-claim read,
+        # `pack_generation_jobs` filtered by status+engine with
+        # `order="requested_at.asc"` - a cross-tenant, unbounded, growing
+        # table (this class's own PAGE comment already names it as such,
+        # Finding 252) where several jobs requested in the same batch (a
+        # bulk "generate all" action, or simply several companies compiling
+        # at once) can share an identical `requested_at` timestamp.
+        order = f"{order},id.asc" if order else "id.asc"
+        parts = ["select=*"] + self._filters(filters) + [f"order={order}"]
         out, offset = [], 0
         while True:
             page = json.loads(self._req(
