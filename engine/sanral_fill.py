@@ -546,6 +546,19 @@ CERT_CELL = "C33"
 CERT_YES, CERT_NO = "Verification Certificate", "No Valid Certificate"
 
 
+def _parse_iso_date(value):
+    """str(value)[:10] as a real date, or None - never a raw string compare
+    (">="/"<"), which a non-ISO value can pass or fail by sheer lexicographic
+    accident regardless of the real calendar date. Same "unreadable ->
+    unknown, never a confident wrong answer" rule as pdf_merge.expiry_warning()."""
+    if not value:
+        return None
+    try:
+        return datetime.date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
+
+
 def _log(log, kind, key, value=None, reason=None):
     if log is None:
         return
@@ -590,7 +603,24 @@ def fill_company_front(wb, co, closing_date=None, log=None, sheet="TEND 1X"):
 
     # C33 "Verification Certificate Attached?"
     proof, expiry = co.get("bee_proof_type"), co.get("bee_proof_expiry")
-    valid = bool(expiry) and (closing_date is None or str(expiry)[:10] >= str(closing_date)[:10])
+    # Finding, standing QA/robustness review, SANRAL pack rotation: this used
+    # to compare `expiry`/`closing_date` as raw STRINGS (`str(expiry)[:10] >=
+    # str(closing_date)[:10]`), never going through validityAtClosing() (so
+    # unaffected by that function's own Finding-566 fix) or pdf_merge.py's own
+    # established expiry_warning() pattern. A non-ISO expiry - confirmed real
+    # and reachable, companyProfileUpdate.ts's own `bee_proof_expiry` writer
+    # had no format check at all until this same pass - read as "valid" by
+    # sheer lexicographic luck ("not-a-real-date" >= "2026-12-20" is True
+    # only because "n" > "2"), writing "Verification Certificate" (CERT_YES)
+    # onto the real, submitted SANRAL TEND 1X form for a company whose real
+    # B-BBEE proof expiry can't actually be determined. Fixed to parse both
+    # dates for real, mirroring pdf_merge.expiry_warning()'s own "unreadable
+    # -> None, never a confident wrong answer" rule - here that means
+    # `valid=False`, the safe direction (never claims a certificate is valid
+    # when it can't tell), not a crash.
+    expiry_date = _parse_iso_date(expiry)
+    closing = _parse_iso_date(closing_date)
+    valid = expiry_date is not None and (closing is None or expiry_date >= closing)
     if wb.controls.get(T, {}).get(CERT_CELL):
         if proof == "certificate" and valid:
             wb.set_dropdown(T, CERT_CELL, CERT_YES)
@@ -607,6 +637,7 @@ def fill_company_front(wb, co, closing_date=None, log=None, sheet="TEND 1X"):
             wb.set_dropdown(T, CERT_CELL, CERT_NO)
             why = ("no B-BBEE proof is recorded" if not proof else
                    "the B-BBEE proof on file has no expiry date" if not expiry else
+                   "the B-BBEE proof on file's expiry date can't be read" if expiry_date is None else
                    f"the B-BBEE proof on file expires {expiry}, before this tender closes")
             notes.append(f"TEND 1X C33 set to 'No Valid Certificate' because {why} (SANRAL ships 'Verification "
                          "Certificate'; with no valid certificate the B-BBEE score is 0). Update the vault and "
