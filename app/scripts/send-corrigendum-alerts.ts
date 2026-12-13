@@ -47,12 +47,54 @@
 //
 // Run: node --experimental-strip-types scripts/send-corrigendum-alerts.ts
 // Needs: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, RESEND_API_KEY
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import { corrigendumAlertEmail } from "../lib/emailTemplatesTier1.ts";
 import { sendTransactionalEmail } from "../lib/resendEmail.ts";
 import { criticalBidRecipients } from "../lib/notificationRecipients.ts";
 import { changesForDoc, isCorrigendumCandidate, type WatchedDocRow } from "../lib/corrigendumAlerts.ts";
 import { parseSenderCliArgs, printDryRunTable, testIdempotencyKey, type DryRunRow } from "../lib/senderCliArgs.ts";
+import { fetchAllRows } from "../lib/supabasePaging.ts";
+
+type SupabaseService = SupabaseClient;
+
+export type CorrigendumNotificationRow = { company_id: string; watched_document_id: string; tender_id: string; pipeline_stage: string | null; created_at: string };
+
+// Unlike every other sender script in this directory, this one read
+// tender_update_notifications with a plain, unranged `.select()` and no
+// `.order()` at all - the exact shape `lib/supabasePaging.ts`'s own header
+// comment documents silently hitting PostgREST's 1000-row db-max-rows cap
+// (confirmed live project-wide), the identical bug class already fixed in
+// every sibling sender (send-returnables-digest.ts, send-deadline-
+// reminders.ts, send-onboarding-nudges.ts, etc. - all via fetchAllRows()).
+// This read runs under the SERVICE ROLE key against a table written
+// continuously, system-wide, by watch_tender_updates.py for every company x
+// newly-seen document at once - not one company's own slice - so it grows
+// with total platform addendum/corrigendum volume, not any one company's.
+// Past the cap, whichever (company, document) rows sort past row 1000 would
+// silently never get this alert at all - the exact "critical, bid-
+// protecting information" this script's own header comment says must never
+// be a discretionary miss. No `id` column on this table (migration 0039:
+// primary key is the compound (company_id, watched_document_id)), so that
+// pair is the tie-breaker, ordered explicitly for a stable .range() across
+// pages - the same "order by the real unique key" fix as Finding 520.
+const MAX_NOTIFICATION_ROWS = 20_000;
+
+export async function corrigendumCandidateRows(
+  supabase: SupabaseService,
+  sinceIso: string,
+  scopeCompanyId: string | null | undefined,
+): Promise<{ rows: CorrigendumNotificationRow[]; error: string | null }> {
+  return fetchAllRows<CorrigendumNotificationRow>((from, to) => {
+    let query = supabase
+      .from("tender_update_notifications")
+      .select("company_id, watched_document_id, tender_id, pipeline_stage, created_at")
+      .gte("created_at", sinceIso)
+      .order("company_id", { ascending: true })
+      .order("watched_document_id", { ascending: true });
+    if (scopeCompanyId) query = query.eq("company_id", scopeCompanyId);
+    return query.range(from, to) as unknown as PromiseLike<{ data: CorrigendumNotificationRow[] | null; error: { message: string } | null }>;
+  }, MAX_NOTIFICATION_ROWS);
+}
 
 async function main() {
   const { dryRun, companyId: scopeCompanyId, testRecipient } = parseSenderCliArgs(process.argv.slice(2));
@@ -76,12 +118,7 @@ async function main() {
   // nothing new to find past this horizon - same reasoning
   // deadlineReminderCandidates() bounds its own tender read.
   const sinceIso = new Date(Date.now() - 14 * 24 * 60 * 60 * 1000).toISOString();
-  let query = supabase
-    .from("tender_update_notifications")
-    .select("company_id, watched_document_id, tender_id, pipeline_stage, created_at")
-    .gte("created_at", sinceIso);
-  if (scopeCompanyId) query = query.eq("company_id", scopeCompanyId);
-  const { data: rows, error: rowsError } = await query;
+  const { rows, error: rowsError } = await corrigendumCandidateRows(supabase, sinceIso, scopeCompanyId);
   if (rowsError) {
     console.error("Could not read tender_update_notifications", rowsError);
     process.exit(1);
