@@ -141,6 +141,32 @@ def vault_document_mismatch_warning(column, local_path):
     return None
 
 
+def returnable_document_warning(col, exp_col, path, is_vault_copy, company, closing):
+    """Non-blocking checklist warning for one returnable's resolved document
+    (step 4 of build_general_pack(), below) - an expiry warning only for a
+    vault copy (a per-tender upload carries no known expiry metadata, same
+    reasoning as before this fix), and a content-sanity mismatch warning
+    (vault_document_mismatch_warning()) for EITHER kind of copy.
+
+    QA pass, 2026-12-13 (non-SANRAL pack rotation): the mismatch check used
+    to run ONLY against a vault copy, on the reasoning that a per-tender
+    upload "was chosen fresh for THIS tender, not pulled blind from a vault
+    slot that might hold the wrong thing" - but lib/generalTender.ts's own
+    `tax`/`cidb` cases offer the exact same "Upload for this tender" button
+    (general-actions.ts's uploadTenderDocument()) for these same vault-
+    linked returnables, and a company can click it and attach the wrong
+    file just as easily as the original 2026-10-28 misfiled-COID incident
+    happened on the vault (this module's own VAULT_MISMATCH_KEYWORDS
+    comment) - a fresh upload is no less exposed to "wrong file, right-
+    looking slot" than an old vault slot is. Now runs unconditionally
+    whenever this returnable has a vault column at all, vault copy or
+    per-tender upload either way."""
+    warning = expiry_warning(company.get(exp_col), closing) if exp_col and is_vault_copy else None
+    if not warning and col:
+        warning = vault_document_mismatch_warning(col, path)
+    return warning
+
+
 # Labels for vault_document_mismatch_warning()'s own messages - same wording
 # lib/vaultDocuments.ts's VAULT_DOCUMENTS gives each column on the app side.
 VAULT_LABEL_FOR = {
@@ -606,18 +632,11 @@ def build_general_pack(*, manifest, local_docs, company, signatory, answers, ten
             continue
         pdf, why = to_pdf(path, conv_dir)
         exp_col = VAULT_EXPIRY_FOR.get(r["key"])
-        # An expired vault copy is still included, with a checklist WARNING
-        # (pdf_merge.expiry_warning, same rule as the SANRAL pack) - a
-        # per-tender upload replaces the vault copy, so its date isn't known.
-        warning = expiry_warning(company.get(exp_col), closing) if exp_col and not files.get("upload:" + r["key"]) else None
-        # Content-sanity check (see VAULT_MISMATCH_KEYWORDS's own comment) -
-        # only against the vault copy's own filename: a per-tender upload
-        # (files.get("upload:" + r["key"])) was chosen fresh for THIS tender,
-        # not pulled blind from a vault slot that might hold the wrong thing.
-        if not warning and col and not files.get("upload:" + r["key"]):
-            warning = vault_document_mismatch_warning(col, path)
+        is_vault_copy = not files.get("upload:" + r["key"])
+        warning = returnable_document_warning(col, exp_col, path, is_vault_copy, company, closing)
         if warning:
-            by_hand.append({"title": title, "reason": f"the vault copy {warning[0].lower() + warning[1:]}"})
+            source = "vault copy" if is_vault_copy else "document uploaded for this tender"
+            by_hand.append({"title": title, "reason": f"the {source} {warning[0].lower() + warning[1:]}"})
         sections.append({"title": title, "envelope": DOCS_ENV, "pdf": pdf, "warning": warning if pdf else None,
                          "omitted_reason": None if pdf else f"could not convert ({why})"})
 

@@ -61,6 +61,45 @@ def test_no_local_path_is_a_no_op_not_a_crash():
     check("empty path never crashes", pack.vault_document_mismatch_warning("coid_letter_document_path", None) is None)
 
 
+def test_returnable_document_warning_catches_a_misfiled_per_tender_upload_too():
+    print("QA pass, 2026-12-13 (non-SANRAL pack rotation): the real "
+          "2026-10-28 misfiled-COID incident is just as reachable through "
+          "'Upload for this tender' (general-actions.ts's "
+          "uploadTenderDocument(), offered for the same vault-linked "
+          "returnable by lib/generalTender.ts's own tax/cidb cases) as it "
+          "is through the vault itself - the mismatch check must run for "
+          "BOTH, not just a vault copy")
+    misfiled_path = "/tmp/x/BBBEE_Affidavit.docx"
+    # A per-tender upload (is_vault_copy=False) into the COID slot with the
+    # real misfiled filename - must still be flagged.
+    warning = pack.returnable_document_warning(
+        "coid_letter_document_path", "coid_letter_of_good_standing_expiry", misfiled_path, False, {}, None
+    )
+    check("a misfiled PER-TENDER upload is flagged, not silently passed", warning is not None, warning)
+    check("message still names the B-BBEE Affidavit", warning and "B-BBEE Affidavit" in warning, warning)
+    # The matching, correctly-named vault copy must still be flagged too -
+    # this is not a regression on the original, already-working vault path.
+    vault_warning = pack.returnable_document_warning(
+        "coid_letter_document_path", "coid_letter_of_good_standing_expiry", misfiled_path, True, {}, None
+    )
+    check("the original vault-copy path is unaffected", vault_warning is not None, vault_warning)
+    # A per-tender upload never gets an expiry warning (no known expiry
+    # metadata for a fresh upload) - unaffected by this fix either way.
+    correctly_named = "/tmp/x/COID_Letter_of_Good_Standing.pdf"
+    no_expiry_warning = pack.returnable_document_warning(
+        "coid_letter_document_path", "coid_letter_of_good_standing_expiry", correctly_named, False,
+        {"coid_letter_of_good_standing_expiry": "2020-01-01"}, "2026-12-01"
+    )
+    check("a per-tender upload never gets an expiry warning, only the mismatch check", no_expiry_warning is None, no_expiry_warning)
+    # The vault copy of the SAME expired date DOES get the expiry warning -
+    # the long-standing, already-correct vault behaviour, unaffected.
+    vault_expiry_warning = pack.returnable_document_warning(
+        "coid_letter_document_path", "coid_letter_of_good_standing_expiry", correctly_named, True,
+        {"coid_letter_of_good_standing_expiry": "2020-01-01"}, "2026-12-01"
+    )
+    check("the vault copy of an expired document still gets the expiry warning", vault_expiry_warning is not None, vault_expiry_warning)
+
+
 def test_cidb_vault_document_is_now_reachable_from_a_general_pack():
     print("VAULT_FILE_FOR/VAULT_EXPIRY_FOR/VAULT_COLUMNS: a company's own uploaded CIDB "
           "certificate (migration 0063) is actually reachable, not silently dropped")
@@ -167,6 +206,7 @@ def main():
     test_flags_a_bee_or_tax_filename_with_no_matching_keyword_at_all()
     test_no_rule_for_a_column_the_brief_did_not_ask_for()
     test_no_local_path_is_a_no_op_not_a_crash()
+    test_returnable_document_warning_catches_a_misfiled_per_tender_upload_too()
     test_cidb_vault_document_is_now_reachable_from_a_general_pack()
     test_still_to_write_includes_a_genuinely_missing_field_with_no_value_on_file()
     test_buyer_form_note_includes_a_genuinely_missing_field_with_no_value_on_file()
