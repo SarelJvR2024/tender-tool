@@ -20074,3 +20074,24 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-13: SANRAL pack rotation (27th lap) - genuine negative
+
+**Area:** SANRAL pack, 27th lap (26th lap genuine negative was PR #478, this same window).
+
+**What was checked.** Re-derived the rotation tally fresh from the live 20-PR open list: the last 14 open PRs split a perfect 2x across all 7 areas; worker/job-queue (PR #484, the immediately-preceding pick) excluded; among the remaining 6, SANRAL pack had the lowest max open-PR-number (#478) - picked for this lap.
+
+Continued from the 26th lap's own coverage (`harness_pack.py`, `bridge_selftest.py`) into the two remaining pieces not yet read closely this window: `engine/pack/pdf_merge.py`'s `verify_pack()` (the real post-merge PDF read-back check `process_pack_jobs.py` runs before marking a job ready) and `engine/sanral_fill.py`'s `_zip_bomb_guard()` (the decompression-size guard on every real `.xlsm` upload this engine opens).
+
+**Two leads investigated, both correctly ruled out before writing anything up:**
+
+1. **`verify_pack()`'s page-index set** (`for i in sorted({0, total // 2, total - 1})`) would use a negative index (`total - 1 == -1`) if the merged PDF ever came back with zero pages - checked whether a genuinely empty merged PDF is architecturally reachable: every real pack always has at least a contents page plus one real section before `build_submission_pack()` ever reaches the merge step, so `total == 0` has no real path to this function. Not pursued - the same "assumed invariant actually holds, confirmed by tracing the real call path" discipline this window's own false-lead write-ups have used.
+2. **`verify_pack()`'s contents-entry check** matches on only the first 3 words of a section's title (`head = " ".join(s["title"].split()[:3])`) - if two sections in the same pack shared an identical 3-word prefix, a genuinely wrong/missing contents entry for the second one could pass unnoticed (a false "verified", not a false failure). Checked for a real occurrence: SANRAL's own fixed section-title set (Form of Offer, Contract Data, the Technical/Financial workbooks, etc.) has no two titles sharing a 3-word prefix, confirmed by reading `assemble_pack.py`'s own section-title constants. A real but currently-unreachable weak spot in the verification logic itself, not a live bug - logged as a backlog lead rather than forced into a finding with no real repro.
+
+`_zip_bomb_guard()` read end to end - already correctly bounds both per-member and total decompressed size before any content is trusted, no bug.
+
+**Result: no new bug found.**
+
+**Backlog status.** One new, narrowly-scoped backlog lead: `pdf_merge.py`'s `verify_pack()` contents-entry check only compares the first 3 words of each section title, which could mask a real contents-page error if SANRAL ever introduces two differently-shaped sections sharing a 3-word title prefix - not reachable with today's fixed section-title set, but worth widening the match (e.g. including the page range, which the check already also requires) if that set ever grows.
