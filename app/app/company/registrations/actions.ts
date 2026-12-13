@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { MAX_UPLOAD_BYTES, VAULT_BUCKET } from "@/lib/vaultDocuments";
 import { KIND_LABELS, parseHolder, type RegistrationScope } from "@/lib/registrations";
 import { safeFileName } from "@/lib/safeFileName";
+import { ISO_DATE } from "@/lib/cvExtraction";
 
 // Held registrations (0050). The 0050 trigger is the authority on scope
 // (company / person / both), stored_in types, and same-company holders; these
@@ -42,6 +43,26 @@ export async function saveHeldRegistration(formData: FormData) {
   if (!typeId) fail("Choose the registration type.", anchor);
   const holder = parseHolder(str(formData, "holder"));
   if (!holder) fail("Choose who holds it.", anchor);
+
+  // Finding 569: held_registrations' three date columns feed
+  // validityAtClosing() (via registrationValidity(), tenderCompliance.ts)
+  // with no ISO_DATE write-side guard at all - unlike every OTHER real
+  // caller of that same function (companies'/people's own expiry columns,
+  // all covered by Findings 466-483). A non-ISO expiry_date doesn't crash
+  // there: daysUntil() correctly returns null for it, but validityAtClosing()
+  // never special-cases that null - it falls through JS's own null-as-0
+  // comparison coercion and reports status: "have" ("valid until <garbage>")
+  // when there's no closing date to compare against, exactly the "confident
+  // wrong answer" dates.ts's own daysUntil() comment says this bug class
+  // must never produce.
+  for (const [field, label] of [
+    ["issued_on", "Issued on"],
+    ["expiry_date", "Expiry date"],
+    ["certified_on", "Copy certified on"],
+  ] as const) {
+    const v = str(formData, field);
+    if (v && !ISO_DATE.test(v)) fail(`${label}: "${v}" isn't a date (yyyy-mm-dd).`, anchor);
+  }
 
   const row = {
     company_id: companyId,
