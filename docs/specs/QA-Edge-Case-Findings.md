@@ -20074,3 +20074,19 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-13: worker/job-queue rotation (29th lap) - genuine negative
+
+**Area:** worker/job-queue, 29th lap (28th lap genuine negative was PR #477, this same window).
+
+**What was checked.** Re-derived the rotation tally fresh from the live 20-PR open list: the last 14 open PRs split a perfect 2x across all 7 areas; non-SANRAL pack (PR #483, the immediately-preceding pick) excluded; among the remaining 6, worker/job-queue had the lowest max open-PR-number (#477) - picked for this lap.
+
+The 28th lap (this same window) already read `engine/worker/poll_loop.py`, `engine/worker/run_bridges.py` and `engine/alerts/system_alerts.py` end to end and found them correctly hardened. This lap read the two remaining files in `engine/alerts/`/`engine/worker/` not yet covered by name: `engine/alerts/check_system_alerts.py` (196 lines) and re-confirmed `engine/worker/fake_supabase.py`'s own state against the still-open PRs touching it.
+
+**`check_system_alerts.py` checked end to end.** Already correctly hardened: `AlertsRest.open_alerts()`'s own pagination already appends `,id.asc` to its `order=last_seen_at.desc` (the exact tie-breaker fix this window's own "stable pagination" family has been adding everywhere else) - this file was never missing it. `check()`'s per-alert `mark_reported()` loop already wraps each call in its own `try/except` (a dated fix, 2026-10-30, documented in its own comment, citing the identical "one bad item loses every other already-good item" bug class this window's own Finding 521 closed for `tender_enrichment.py`) - confirmed the fix is real and still in place, not regressed.
+
+**Result: no new bug found.** This area is now fully covered across both of this window's own laps: `poll_loop.py`, `run_bridges.py`, `system_alerts.py` and `check_system_alerts.py` - every file in `engine/worker/`/`engine/alerts/` - read end to end with nothing new found in either lap. The area's one active bug family (stable-pagination tie-breaker) remains already fully identified and sitting on 10+ open PRs, not re-investigated.
+
+**Backlog status.** No new standing item. Nothing deferred - genuinely clean, two laps running, for this specific pair of directories.
