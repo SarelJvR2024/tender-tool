@@ -264,6 +264,71 @@ def test_supabase_rest_select_paginates_past_postgrests_own_db_max_rows_cap():
           [r["id"] for r in got] == list(range(2500)), [r["id"] for r in got[:3]] + ["..."])
 
 
+def test_supabase_rest_select_sends_a_stable_tie_breaker_for_pagination():
+    print("SupabaseRest.select() used to send NO forced tie-breaker at all - the same "
+          "'stable pagination tie-breaker' gap Findings 511/513/514/515/516/517 already "
+          "fixed in five other independent Supabase-REST helpers, never swept to this "
+          "sixth one. Most reachable real caller: process_pending()'s own job-claim read, "
+          "pack_generation_jobs filtered by status+engine with order='requested_at.asc' - "
+          "a cross-tenant, unbounded table (Finding 252) where several jobs requested in "
+          "the same batch can share an identical requested_at timestamp.")
+    client = ppj.SupabaseRest("https://example.test", "k")
+    calls = []
+
+    def fake_req(method, path, body=None, headers=None, raw=None):
+        qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+        calls.append(qs.get("order", [None])[0])
+        return b"[]"
+
+    client._req = fake_req
+    client.select("pack_generation_jobs", {"status": "requested"}, order="requested_at.asc")
+    check("a caller-supplied order gets id.asc appended as a forced tie-breaker",
+          calls[0] == "requested_at.asc,id.asc", calls[0])
+
+    calls.clear()
+    client.select("tender_requirements")
+    check("no caller order at all still sends id.asc alone, never an unordered page",
+          calls[0] == "id.asc", calls[0])
+
+
+def test_supabase_rest_select_tie_breaker_actually_prevents_a_skipped_or_duplicated_row():
+    print("Reproducing the real failure the tie-breaker above prevents: PostgREST's own "
+          "ORDER BY is not required to break ties consistently across two separate "
+          "requests sharing the exact same order-by value - without a secondary key, a "
+          "row can sort differently on the next page's own query than it did on this "
+          "page's, getting skipped or duplicated at the page boundary. Same TiedServer "
+          "shape as engine/discovery/test_company_profiles.py's own Finding 513 test.")
+
+    class TiedServer:
+        """3 jobs share requested_at 'T1' (ids 1/2/3), 2 share 'T2' (ids 4/5)."""
+        ROWS = {1: "T1", 2: "T1", 3: "T1", 4: "T2", 5: "T2"}
+        TIE_ORDERS = [[1, 2, 3], [3, 1, 2]]
+
+        def __init__(self):
+            self.calls = 0
+
+        def req(self, method, path, body=None, headers=None, raw=None):
+            qs = urllib.parse.parse_qs(path.split("?", 1)[1] if "?" in path else "")
+            offset = int(qs.get("offset", ["0"])[0])
+            limit = int(qs.get("limit", ["1000"])[0])
+            order = qs.get("order", [""])[0]
+            if order.endswith(",id.asc"):
+                ordered = [1, 2, 3, 4, 5]  # a real secondary key makes this deterministic every time
+            else:
+                ordered = self.TIE_ORDERS[self.calls % 2] + [4, 5]
+            self.calls += 1
+            return json.dumps([{"id": i, "requested_at": self.ROWS[i]} for i in ordered[offset:offset + limit]]).encode()
+
+    client = ppj.SupabaseRest("https://example.test", "k")
+    server = TiedServer()
+    client._req = server.req
+    client.PAGE = 2
+    rows = client.select("pack_generation_jobs", order="requested_at.asc")
+    ids = [r["id"] for r in rows]
+    check("every real job row is returned exactly once, none skipped or duplicated across the page boundary",
+          sorted(set(ids)) == [1, 2, 3, 4, 5] and len(ids) == len(set(ids)), f"got ids {ids}")
+
+
 def test_process_job_sends_the_pack_ready_email_on_success():
     print("process_job(): on a successful SANRAL pack build, send_pack_ready_email() is now "
           "called with (client, job, page_count, APP_URL) - the Finding this pass fixed: this "
@@ -821,6 +886,8 @@ def main():
     test_process_pending_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_supabase_rest_rpc_posts_to_rpc_endpoint_and_parses_the_response()
     test_supabase_rest_select_paginates_past_postgrests_own_db_max_rows_cap()
+    test_supabase_rest_select_sends_a_stable_tie_breaker_for_pagination()
+    test_supabase_rest_select_tie_breaker_actually_prevents_a_skipped_or_duplicated_row()
     test_process_job_sends_the_pack_ready_email_on_success()
     test_process_job_writes_field_provenance_to_the_db_on_success()
     test_process_job_skips_the_field_provenance_upsert_when_the_file_is_absent()
