@@ -20074,3 +20074,22 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-13: CV/intake rotation (26th lap) - genuine negative
+
+**Area:** CV/intake, 26th lap (25th was PR #479's own genuine negative; Finding 569/PR #486, this same window's own `held_registrations` fix, started from this exact area's own density check but doesn't get a relabelled lap number since it was a real fix).
+
+**What was checked.** Re-derived the rotation tally fresh from the live 14-most-recent-open-PR list: a perfect 2x split across all 7 areas (PR #492, this window's own SANRAL-pack fix, excluded as the immediately-preceding pick). Among the remaining 6, CV/intake had the lowest max open-PR-number (#486) - picked for this lap.
+
+Checked every open PR's own changed-files list first. Already covered, avoided: `app/app/people/actions.ts` (#486, this session's own in-flight fix), `engine/cv/extract_cv_fields.py` (#458, #424), `engine/onboarding/classify_documents.py` (#444).
+
+**Files read end to end, no new bug found:**
+- `app/app/my-cv/page.tsx` (already heavily reviewed - Findings 445/431/432/467 all cross-referenced inline).
+- `app/app/my-cv/actions.ts`'s `saveMyDetails()` - re-verified Finding 483's own ISO_DATE loop (`highest_graduated`/`ecsa_expiry`/`sacpcmp_expiry`) is still intact and complete against the real form fields `my-cv/page.tsx` renders.
+- `app/app/people/[id]/page.tsx` (1044 lines - finished the read begun in an earlier, interrupted lap, past line 494 to the end). `ConditionalRegistration` (SACNASP/SAGC, `people` columns) already covered by Finding 483's own `savePerson()` fix. The separate "Other registrations a tender asks for" card's own `addPersonCatalogRegistration()` form is this same window's own Finding 569, already fixed on #486. Its read-only display of `held_registrations.expiry_date` (the Pill/tone shown per held registration) goes through `lib/dates.ts`'s `expiryStatus()` → `daysUntil()`, already confirmed safe for a malformed date (returns "Not on file"/muted, never a confident wrong tone).
+
+**Result: no new bug found this lap.** Both halves of this exact window's own near-"held_registrations" investigation (the write-side gap now fixed on #486, and the read-side display shown on this very page) were re-traced end to end and confirmed consistent and safe.
+
+**Backlog status.** No new standing item opened.
