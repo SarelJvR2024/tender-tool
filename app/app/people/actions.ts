@@ -1111,13 +1111,21 @@ export async function addPersonCatalogRegistration(formData: FormData) {
     .is("owner_company_id", null)
     .maybeSingle();
   if (!type) redirect(`${back}?error=${encodeURIComponent(`The registration type "${slug}" isn't in the catalog.`)}#registrations-asked`);
+  // Finding 569: this table's own `expiry_date` feeds validityAtClosing()
+  // (via registrationValidity(), tenderCompliance.ts) with no ISO_DATE
+  // write-side guard - the same gap just closed on this column's OTHER real
+  // writer, /company/registrations/actions.ts's saveHeldRegistration().
+  const expiryDate = str(formData, "expiry_date");
+  if (expiryDate && !ISO_DATE.test(expiryDate)) {
+    redirect(`${back}?error=${encodeURIComponent(`Expiry date: "${expiryDate}" isn't a date (yyyy-mm-dd).`)}#registrations-asked`);
+  }
   const { error } = await supabase.from("held_registrations").insert({
     company_id: companyId,
     registration_type_id: type!.id,
     person_id: personId,
     registration_number: str(formData, "registration_number"),
     category: str(formData, "category"),
-    expiry_date: str(formData, "expiry_date"),
+    expiry_date: expiryDate,
   });
   if (error) redirect(`${back}?error=${encodeURIComponent(error.message.replace(/^held_registrations: /, ""))}#registrations-asked`);
   revalidatePath(back);

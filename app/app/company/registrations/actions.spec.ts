@@ -279,6 +279,107 @@ describe("saveHeldRegistration - real update still succeeds", () => {
   });
 });
 
+// Finding 569: this table's own three date columns (issued_on, expiry_date,
+// certified_on) fed no ISO_DATE write-side guard at all - expiry_date in
+// particular reaches validityAtClosing() (via registrationValidity(),
+// tenderCompliance.ts) and, unlike every OTHER real caller of that function
+// (companies'/people's own expiry columns, already covered by Findings
+// 466-483), a malformed value there doesn't crash - daysUntil() correctly
+// returns null for it, but validityAtClosing() never special-cases that
+// null, so it silently reports status: "have" ("valid until <garbage>")
+// when there's no closing date to compare against - a confident wrong
+// answer, not an "unknown". Fixed the same way as every sibling in this
+// lineage: reject it before the write, not after it misleads a reader.
+describe("saveHeldRegistration - issued_on/expiry_date/certified_on are validated as real yyyy-mm-dd dates (Finding 569)", () => {
+  it("refuses a malformed expiry_date and never writes the row", async () => {
+    const { client, uploadCalls } = makeSupabase({
+      fromQueues: [
+        [{ data: { company_id: "company-1" }, error: null }], // requireCompanyId()
+      ],
+    });
+    supabaseState.current = client;
+
+    const { saveHeldRegistration } = await import("./actions");
+
+    const fd = formDataWith({
+      registration_type_id: "22222222-2222-2222-2222-222222222222",
+      holder: "company",
+      expiry_date: "not-a-date",
+    });
+    const url = await expectRedirect(saveHeldRegistration(fd));
+
+    expect(url).toContain("/company/registrations?error=");
+    expect(url).toContain(encodeURIComponent('"not-a-date" isn\'t a date'));
+    expect(uploadCalls).toHaveLength(0);
+  });
+
+  it("refuses a malformed issued_on the same way", async () => {
+    const { client } = makeSupabase({
+      fromQueues: [
+        [{ data: { company_id: "company-1" }, error: null }],
+      ],
+    });
+    supabaseState.current = client;
+
+    const { saveHeldRegistration } = await import("./actions");
+
+    const fd = formDataWith({
+      registration_type_id: "22222222-2222-2222-2222-222222222222",
+      holder: "company",
+      issued_on: "15/03/2020",
+    });
+    const url = await expectRedirect(saveHeldRegistration(fd));
+
+    expect(url).toContain("/company/registrations?error=");
+    expect(url).toContain(encodeURIComponent('isn\'t a date'));
+  });
+
+  it("still saves normally with genuinely valid yyyy-mm-dd dates", async () => {
+    const heldId = "11111111-1111-1111-1111-111111111111";
+    const { client } = makeSupabase({
+      fromQueues: [
+        [{ data: { company_id: "company-1" }, error: null }],
+        [{ data: { id: heldId }, error: null }], // insert
+      ],
+    });
+    supabaseState.current = client;
+
+    const { saveHeldRegistration } = await import("./actions");
+
+    const fd = formDataWith({
+      registration_type_id: "22222222-2222-2222-2222-222222222222",
+      holder: "company",
+      issued_on: "2020-01-01",
+      expiry_date: "2030-06-30",
+      certified_on: "2020-02-15",
+    });
+    const url = await expectRedirect(saveHeldRegistration(fd));
+
+    expect(url).toContain("saved=1");
+  });
+
+  it("still allows leaving all three dates blank", async () => {
+    const heldId = "11111111-1111-1111-1111-111111111111";
+    const { client } = makeSupabase({
+      fromQueues: [
+        [{ data: { company_id: "company-1" }, error: null }],
+        [{ data: { id: heldId }, error: null }],
+      ],
+    });
+    supabaseState.current = client;
+
+    const { saveHeldRegistration } = await import("./actions");
+
+    const fd = formDataWith({
+      registration_type_id: "22222222-2222-2222-2222-222222222222",
+      holder: "company",
+    });
+    const url = await expectRedirect(saveHeldRegistration(fd));
+
+    expect(url).toContain("saved=1");
+  });
+});
+
 // 23b43b4 fixed this file's own edit path (above) but left deleteHeldRegistration()
 // with the identical, worse shape: it reads the registration's own certificate
 // storage_path BEFORE deleting the row, then unconditionally removes that file

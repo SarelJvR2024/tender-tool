@@ -1107,6 +1107,67 @@ describe("saveRoleEligibility - real delete still succeeds", () => {
   });
 });
 
+// Finding 569: held_registrations.expiry_date feeds validityAtClosing() (via
+// registrationValidity(), tenderCompliance.ts) with no ISO_DATE write-side
+// guard at either of its two real writers - this one, and
+// /company/registrations/actions.ts's saveHeldRegistration(), fixed
+// identically in the same pass. Every OTHER real caller of
+// validityAtClosing()/registrationValidity() reads a companies'/people's own
+// expiry column, all already covered by Findings 466-483; held_registrations
+// was the one gap left.
+describe("addPersonCatalogRegistration - expiry_date is validated as a real yyyy-mm-dd date, mirroring Findings 479-483 (Finding 569)", () => {
+  it("refuses a malformed expiry_date", async () => {
+    const { client, insertCalls } = makeSupabase([
+      [{ data: { company_id: "company-1" }, error: null }], // requireCompanyId
+      [{ data: { id: "regtype-1" }, error: null }], // registration_types select
+    ]);
+    supabaseState.current = client;
+
+    const { addPersonCatalogRegistration } = await import("./actions");
+
+    const fd = formDataWith({ person_id: "person-1", slug: "sacap", expiry_date: "not-a-date" });
+    const url = await expectRedirect(addPersonCatalogRegistration(fd));
+
+    expect(url).toContain("/people/person-1?error=");
+    expect(url).toContain(encodeURIComponent('"not-a-date" isn\'t a date'));
+    expect(insertCalls).toHaveLength(0);
+  });
+
+  it("still saves normally with a genuinely valid yyyy-mm-dd expiry_date", async () => {
+    const { client, insertCalls } = makeSupabase([
+      [{ data: { company_id: "company-1" }, error: null }],
+      [{ data: { id: "regtype-1" }, error: null }],
+      [{ data: null, error: null }], // held_registrations insert
+    ]);
+    supabaseState.current = client;
+
+    const { addPersonCatalogRegistration } = await import("./actions");
+
+    const fd = formDataWith({ person_id: "person-1", slug: "sacap", expiry_date: "2030-06-30" });
+    const url = await expectRedirect(addPersonCatalogRegistration(fd));
+
+    expect(url).toBe("/people/person-1#registrations-asked");
+    expect(insertCalls).toHaveLength(1);
+  });
+
+  it("still allows leaving expiry_date blank", async () => {
+    const { client, insertCalls } = makeSupabase([
+      [{ data: { company_id: "company-1" }, error: null }],
+      [{ data: { id: "regtype-1" }, error: null }],
+      [{ data: null, error: null }],
+    ]);
+    supabaseState.current = client;
+
+    const { addPersonCatalogRegistration } = await import("./actions");
+
+    const fd = formDataWith({ person_id: "person-1", slug: "sacap" });
+    const url = await expectRedirect(addPersonCatalogRegistration(fd));
+
+    expect(url).toBe("/people/person-1#registrations-asked");
+    expect(insertCalls).toHaveLength(1);
+  });
+});
+
 // Finding 422: uploadCv()/createPersonWithCv()/attachCvToPerson() (the
 // latter shared by bulkUploadCvs()) each upload the CV file to the
 // cv-documents bucket FIRST, then insert the cv_uploads row that is
