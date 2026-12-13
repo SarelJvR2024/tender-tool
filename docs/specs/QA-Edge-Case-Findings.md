@@ -20074,3 +20074,24 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-13: notify rotation (22nd lap) - genuine negative
+
+**Area:** notify, 22nd lap (21st was PR #445's own genuine negative; Findings 564/568/570 since then were all real fixes without their own relabelled lap number).
+
+**What was checked.** Re-derived the rotation tally fresh from the live 14-most-recent-open-PR list: a perfect 2x split across all 7 areas (PR #493, this window's own CV/intake genuine negative, excluded as the immediately-preceding pick). Among the remaining 6, notify had the lowest max open-PR-number (#487, this session's own Finding 570) - picked for this lap.
+
+Checked every open PR's own changed-files list first. Nearly every file in `app/scripts/` is now in flight: `send-corrigendum-alerts.ts` (#487, this session's own), `send-onboarding-nudges.ts` (#480, #397), `send-returnables-digest.ts` (#473), `send-compliance-digest.ts` (#468), `send-deadline-reminders.ts` (#466), `send-operational-alerts.ts` (#459, #425), `send-founder-digest.ts` (#452), plus `engine/notify/daily_digest.py` (#428). All avoided.
+
+**Files read end to end, no new bug found:**
+- `app/scripts/send-scout-alerts.ts` (154 lines, 0 QA comments - the file this same window's own Finding 570 write-up explicitly flagged for a future notify-area pass). Its own `system_alerts` read (`select(...).is("resolved_at", null).order(...)`) is unranged, the same surface shape as the `fetchAllRows()` bug family - but `system_alerts` is bounded by DISTINCT open issue fingerprints, not occurrence count (the same "bounded by distinct issue types, not row growth" reasoning this doc's own earlier pass already established and ruled out for the admin page's identical reads of this same table) - not pursued as a new finding, since the bound argument applies identically here.
+- `app/lib/scoutAnomalyAlerts.ts` - `scoutAnomalyCandidates()`'s own malformed-`last_seen_at` guard (`Number.isNaN` check) already correctly excludes rather than crashes or silently includes.
+- `app/lib/emailTemplatesTier3.ts` (171 lines, pure rendering) - `founderDailyDigestEmail()`'s own null-metric handling ("Couldn't load", never silently folded into "0") already correct.
+- `engine/notify/record_heartbeat.py` (106 lines) - already correctly never-raises, matching `system_alerts.py`'s own established pattern.
+- `engine/notify/send_pack_ready_email.py` (206 lines) - extensively, already fixed for exactly the claim-timing and per-recipient-isolation bug shapes this QA lineage looks for (5 separate dated fixes already documented inline: 2026-10-28, 2026-10-30, 2026-11-05, 2026-11-06, 2026-11-07, 2026-11-09).
+
+**Result: no new bug found this lap.**
+
+**Backlog status.** No new standing item opened.
