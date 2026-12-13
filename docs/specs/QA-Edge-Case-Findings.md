@@ -20074,3 +20074,24 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-13: discovery rotation (26th lap) - genuine negative
+
+**Area:** discovery, 26th lap (25th was PR #488's own genuine negative).
+
+**What was checked.** Re-derived the rotation tally fresh from the live 14-most-recent-open-PR list: a perfect 2x split across all 7 areas (PR #494, this window's own notify-area genuine negative, excluded as the immediately-preceding pick). Among the remaining 6, discovery had the lowest max open-PR-number (#488) - picked for this lap.
+
+Checked every open PR's own changed-files list first. Already covered, avoided: `randwater.py` (#474), `transnet_etenders.py` (#467), `cidb_tenders.py` (#460), `eskom_bulletin.py` (#453), `etenders_national.py` (#446), `list_tenders.py` (#439), `discovery_downgrades.py` (#426).
+
+**Re-verified (not just trusted from a prior pass's own write-up) that the "reused reference number collides to the identical ocid" bug class is genuinely closed, by reading the real, current code, not the Findings that claimed it:**
+- `kouga.py`'s `_disambiguate_reused_refs()` - present, correct, URL-slug suffix.
+- `vaal_central_water.py`'s `_disambiguate_reused_refs()` - present, correct, a 3-level fallback (`published_date`, then a title hash) since this buyer's rows share one list page as `source_url`.
+- `sars_procurement.py`'s `_disambiguate_reused_refs()` - present, correct, URL-slug suffix (SARS gives each tender its own stable detail-page URL, confirmed by reading the comment's own reasoning against the code, not assuming it). Also re-checked `fetch_releases()`'s own in-page dedup (keyed on `url`, not `ref`, per this exact file's own documented history of a worse, now-fixed bug where keying on `ref` silently DROPPED a genuine re-advertisement instead of merely mis-merging it).
+
+**One theoretical, architecturally-missing-resilience lead considered and NOT pursued, consistent with the exact reasoning the 25th lap already applied to `capetown_procurement.py`'s own `fetch_rfqs()`:** `sars_procurement.py`'s `fetch_releases()` calls `normalize(e, docs)` directly inside its loop with no `try/except` around that one call (only `fetch_documents()` is guarded) - but `normalize()`'s own internals (`sh.release()`, `sh.norm_ref()`) are already-hardened pure string/regex operations with no realistic crash path from the plain-string inputs `parse_listing()` ever produces. Same conclusion for `kouga.py`'s own unguarded `[normalize(*c) for c in cards]` list comprehension - no concrete crash path through its own already-safe downstream helpers either.
+
+**Result: no new bug found this lap.** The "reused reference" family is genuinely, verifiably closed across all 4 real sibling readers that claim it; no new gap found in any of the three files read end to end this pass.
+
+**Backlog status.** No new standing item opened.
