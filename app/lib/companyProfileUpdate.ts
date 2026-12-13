@@ -1,5 +1,4 @@
 import { BEE_PROOF_TYPES } from "./vaultDocuments.ts";
-import { ISO_DATE } from "./cvExtraction.ts";
 
 /**
  * Fields the company edit form (app/company/page.tsx) and the onboarding
@@ -145,27 +144,7 @@ export function buildCompanyUpdate(formData: FormData): { update: CompanyUpdate;
     const raw = formData.get(field);
     if (raw === null) continue;
     const trimmed = (raw as string).trim();
-    if (trimmed === "") {
-      update[field] = null;
-      continue;
-    }
-    // Finding, standing QA/robustness review, SANRAL pack rotation: this
-    // loop had NO format check at all - unlike every sibling writer this
-    // lineage already covers (people/projects/experience_items/my-cv,
-    // Findings 479-483; held_registrations, Finding 569) - for the ONE
-    // shared writer of `companies`' own 7 expiry/dated columns, used by
-    // THREE real Server Actions (company/actions.ts, onboarding/actions.ts,
-    // tenders/[id]/vault-quick-fix-actions.ts). Confirmed real and severe:
-    // `engine/sanral_fill.py`'s own C33 "Verification Certificate
-    // Attached?" check does a raw string `>=` comparison on `bee_proof_expiry`
-    // (not validityAtClosing(), so unaffected by that function's own
-    // Finding-566 fix) - a non-ISO value there reads as "valid" by sheer
-    // lexicographic luck and prints "Verification Certificate" on the real
-    // SANRAL TEND 1X form. See that file's own fix in this same PR.
-    if (!ISO_DATE.test(trimmed)) {
-      return { update, error: `"${field.replace(/_/g, " ")}" isn't a date (yyyy-mm-dd).` };
-    }
-    update[field] = trimmed;
+    update[field] = trimmed === "" ? null : trimmed;
   }
 
   for (const field of COMPANY_NUMERIC_FIELDS) {
