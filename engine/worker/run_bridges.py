@@ -109,6 +109,21 @@ DEFAULT_BRIDGE_TIMEOUT = 30 * 60  # a whole tender pack can take a while; a hung
 
 class BridgeRunner:
     def __init__(self, scripts, timeout=DEFAULT_BRIDGE_TIMEOUT, extra_args=(), log=print):
+        # QA pass, 2026-12-14 (worker/job-queue rotation, Finding 576):
+        # poll_loop.poll_forever() already validates its own interval (and,
+        # once PR #350/Finding 512 lands, max_runtime) against <= 0 before
+        # ever running with it - this runner's own --timeout/`timeout` was
+        # the one remaining unvalidated input in the same family. Confirmed
+        # directly: subprocess.communicate(timeout=0) and a negative timeout
+        # both raise TimeoutExpired IMMEDIATELY, every call, not just for a
+        # genuinely slow bridge - so a `timeout` of 0 or less doesn't risk
+        # killing a slow pass early, it kills every bridge on every single
+        # cycle, turning the whole worker into a permanent no-op (every CV/
+        # pack/general/onboarding/narrative request queues forever) while
+        # still logging a "timed out" critical alert each cycle, as if it
+        # were doing real work.
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0 seconds")
         self.scripts = scripts            # list of (label, absolute path)
         self.timeout = timeout
         self.extra_args = list(extra_args)
@@ -267,6 +282,8 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.interval <= 0:
         ap.error("--interval must be a positive number of seconds")
+    if args.timeout <= 0:
+        ap.error("--timeout must be a positive number of seconds")
 
     names = resolve_bridge_names(args.bridge)
     runner = BridgeRunner(resolve_scripts(names, args.script), timeout=args.timeout)
