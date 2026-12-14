@@ -355,6 +355,50 @@ def test_sanral_keyperson_project_with_null_position_held_does_not_crash():
           and cells[4] == "2023-01-01" and cells[5] == "A Buyer", cells)
 
 
+def test_sort_projects_most_recent_first_puts_an_ongoing_project_ahead_of_completed_ones():
+    print("_sort_projects_most_recent_first(): a project with no end date (still ongoing) "
+          "must sort AHEAD of every completed project, not behind all of them")
+    # Finding 575 (standing QA/robustness review, CV/intake rotation, 2026-12-14): both
+    # build_sanral_keyperson() and build_world_bank() used to sort projects by
+    # `p.get("end", "") or ""` alone, reverse=True - an ongoing project's own key ("")
+    # is lexicographically the SMALLEST possible string, so reverse=True pushed it to
+    # the very END of the list, behind every completed project with a real end date.
+    # The single most relevant project for a key-person CV - the person's own current,
+    # still-running assignment - sorted as the LEAST recent, and in "summary" detail
+    # mode (the module's own default, capped at SANRAL_MAX_PROJECTS_SUMMARY=3) could be
+    # cut off the generated CV entirely in favour of older, already-completed work.
+    projects = [
+        {"client_and_number": "Completed 2023", "end": "2023-06-30"},
+        {"client_and_number": "Completed 2024", "end": "2024-06-30"},
+        {"client_and_number": "Still Ongoing", "end": None},
+        {"client_and_number": "Completed 2022", "end": "2022-06-30"},
+    ]
+    order = [p["client_and_number"] for p in gc._sort_projects_most_recent_first(projects)]
+    check("the ongoing project sorts FIRST, not last", order[0] == "Still Ongoing", order)
+    check("the completed projects keep their own correct most-recent-first order after it",
+          order[1:] == ["Completed 2024", "Completed 2023", "Completed 2022"], order)
+
+
+def test_summary_cap_includes_the_ongoing_project_not_just_older_completed_ones():
+    print("build_sanral_keyperson: 'summary' detail mode's own 3-project cap must include "
+          "a person's current, ongoing project - not silently drop it for 3 older, completed ones")
+    person = {"name": "Jane Doe", "role": "Engineer", "qualifications": {},
+              "projects": [
+                  {"client_and_number": "Completed 2020", "end": "2020-06-30"},
+                  {"client_and_number": "Completed 2021", "end": "2021-06-30"},
+                  {"client_and_number": "Completed 2022", "end": "2022-06-30"},
+                  {"client_and_number": "Still Ongoing", "start": "2023-01-01", "end": None},
+              ]}
+    profile = {"company": {"legal_name": "Test Co"}}
+    log = ProvenanceLog(source="test")
+    doc = gc.build_sanral_keyperson(profile, person, "person_1", "summary", None, None, log)
+    shown = {c.text for t in doc.tables for r in t.rows for c in r.cells if c.text.startswith("Completed") or c.text == "Still Ongoing"}
+    check("the ongoing project made it into the capped summary", "Still Ongoing" in shown, shown)
+    check("exactly 3 projects are shown (the cap), not all 4", len(shown) == 3, shown)
+    check("the oldest completed project (2020) is the one cut off, not the ongoing one",
+          "Completed 2020" not in shown, shown)
+
+
 def test_world_bank_education_with_null_institution_does_not_log_the_word_none():
     print("build_world_bank: a qualification with a description but no institution/graduation "
           "date yet must not log 'confirmed' with the literal word 'None' in its provenance entry")
@@ -652,6 +696,8 @@ def main():
     test_world_bank_project_with_null_fields_does_not_print_the_word_none()
     test_world_bank_project_with_null_position_held_does_not_print_the_word_none()
     test_sanral_keyperson_project_with_null_position_held_does_not_crash()
+    test_sort_projects_most_recent_first_puts_an_ongoing_project_ahead_of_completed_ones()
+    test_summary_cap_includes_the_ongoing_project_not_just_older_completed_ones()
     test_world_bank_education_with_null_institution_does_not_log_the_word_none()
     test_sacpcmp_registration_date_now_appears_on_form_b21()
     test_sacpcmp_registration_date_missing_degrades_honestly()

@@ -113,6 +113,31 @@ def _safe_name(raw):
 # Shared helpers
 # ============================================================================
 
+def _sort_projects_most_recent_first(projects):
+    """The "most recent relevant projects" order both CV formats' own
+    Employment Record section (and its "summary" detail mode's
+    SANRAL_MAX_PROJECTS_SUMMARY cap) rely on - QA pass, 2026-12-14 (CV/
+    intake rotation): both builders used to sort by
+    `p.get("end", "") or ""` alone, reverse=True - a project genuinely
+    STILL ONGOING (end_date null, projects.end_date, 0001_init_schema.sql)
+    sorts to the key "" , which is lexicographically the SMALLEST possible
+    string, so `reverse=True` pushed it to the very END of the list - the
+    opposite of "most recent": a person's own current, still-running
+    assignment (the single most relevant project for a key-person CV, and
+    the ordinary case for anyone currently employed) sorted behind every
+    completed project with a real end date, and in "summary" mode (the
+    default `--detail`, capped at SANRAL_MAX_PROJECTS_SUMMARY) could be cut
+    off the generated CV entirely in favour of older, completed work.
+    Treats "still ongoing" as more current than anything already ended -
+    the `(end is None, end)` tuple key makes every ongoing project's own
+    first element True, every completed project's False; True sorts after
+    False, so reverse=True puts every ongoing project first, ahead of every
+    completed one - which then keep their own existing, correct most-
+    recent-first order by end date (the tuple's own second element, same
+    comparison as before this fix)."""
+    return sorted(projects, key=lambda p: (p.get("end") is None, p.get("end") or ""), reverse=True)
+
+
 def _letterhead(d, logo_path):
     if logo_path and os.path.exists(logo_path):
         p = d.add_paragraph()
@@ -326,7 +351,7 @@ def build_sanral_keyperson(profile, person, person_id, detail, tender_ctx, logo_
     # `or` treats null the same as missing, matching this engine's own
     # "never guess, degrade honestly" rule rather than crashing on it.
     projects = person.get("projects") or []
-    sorted_projects = sorted(projects, key=lambda p: p.get("end", "") or "", reverse=True)
+    sorted_projects = _sort_projects_most_recent_first(projects)
     shown = sorted_projects[:SANRAL_MAX_PROJECTS_SUMMARY] if detail == "summary" else sorted_projects
     log.computed(
         "cv.b11.projects_shown", len(shown),
@@ -596,7 +621,7 @@ def build_world_bank(profile, person, person_id, detail, tender_ctx, logo_path, 
     # `or` treats null the same as missing, matching this engine's own
     # "never guess, degrade honestly" rule rather than crashing on it.
     projects = person.get("projects") or []
-    sorted_projects = sorted(projects, key=lambda p: p.get("end", "") or "", reverse=True)
+    sorted_projects = _sort_projects_most_recent_first(projects)
     shown = sorted_projects[:SANRAL_MAX_PROJECTS_SUMMARY] if detail == "summary" else sorted_projects
     log.computed("cv.wb.employment_record_count", len(shown),
                  reason=f"detail={detail}: {'capped at 3 most relevant entries' if detail == 'summary' else 'all entries on file shown'}")
