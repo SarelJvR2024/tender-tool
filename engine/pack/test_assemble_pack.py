@@ -181,11 +181,56 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_forms_pipeline_failure_does_not_lose_the_whole_pack():
+    print("_run_forms_pipeline_step(): a real run_forms_pipeline.main() failure (a malformed "
+          "Word template, an unreadable pack.yaml, a python-docx structural error) degrades to "
+          "a warning, not an exception that would lose the whole pack build")
+    # Finding 574 (standing QA/robustness review, SANRAL pack rotation, 2026-12-14):
+    # build_submission_pack()'s own call to run_forms_pipeline.main() had no
+    # try/except at all - fill_a_forms.py's own header comment already flagged
+    # this exact gap on 2026-11-07, but that pass only fixed the control-
+    # character crash itself, never the structural gap. Worse than the
+    # authority-letter step (Finding 562), since an unguarded failure here
+    # loses the technical/financial sections already built in earlier steps
+    # too, not just this one step's own output.
+    real_main = ap.run_forms_pipeline.main
+
+    def boom(*a, **kw):
+        raise RuntimeError("could not read the Word template (not a valid docx)")
+    ap.run_forms_pipeline.main = boom
+    try:
+        warning = ap._run_forms_pipeline_step("forms_dir", "profile.json", "/tmp/forms_out", "Contract X", "N.007", "pack.yaml")
+        check("a real production failure is caught, not left to raise out of this function", True)
+        check("a warning string is returned, not an exception", isinstance(warning, str), warning)
+        check("the warning names the real failure so a human can act on it",
+              "RuntimeError" in (warning or "") and "not a valid docx" in (warning or ""), warning)
+        check("the warning says the rest of the pack is unaffected", "rest of the pack is unaffected" in (warning or ""), warning)
+    except Exception as e:
+        check("a real production failure is caught, not left to raise out of this function", False, f"{type(e).__name__}: {e}")
+    finally:
+        ap.run_forms_pipeline.main = real_main
+
+    # Happy path: no warning at all, main() called with the exact same args.
+    calls = []
+
+    def ok(*a, **kw):
+        calls.append(a)
+    ap.run_forms_pipeline.main = ok
+    try:
+        warning = ap._run_forms_pipeline_step("forms_dir", "profile.json", "/tmp/forms_out", "Contract X", "N.007", "pack.yaml")
+        check("a genuinely successful run returns no warning at all", warning is None, warning)
+        check("the real function is still called with the same arguments as before this fix",
+              calls == [("forms_dir", "profile.json", "/tmp/forms_out", "Contract X", "N.007", "pack.yaml")], calls)
+    finally:
+        ap.run_forms_pipeline.main = real_main
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_forms_pipeline_failure_does_not_lose_the_whole_pack()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
