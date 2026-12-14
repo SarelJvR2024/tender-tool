@@ -220,6 +220,23 @@ def positions_on_setup(xlsm):
     return {p + 1: str(wb.cached("SETUP", f"{n2col(2 + p)}6") or "").strip() for p in range(20)}
 
 
+def _run_forms_pipeline_step(forms_dir, profile_path, forms_out, contract_label, nra_ref, pack_yaml):
+    """Isolates run_forms_pipeline.main() (C.1.1.1, C.1.2.3, the A-Forms
+    bundle, ACTIONS_TO_SIGN.md, field_provenance.json) so a real, unexpected
+    failure degrades to a warning rather than losing the WHOLE SANRAL pack -
+    build_submission_pack() had no try/except around this call at all. Same
+    isolation shape Finding 562's own _produce_authority_letter() (below)
+    already established for its own, adjacent step, just below this one in
+    the real pipeline order. Returns None on success, a warning string on
+    a real failure - callers append the warning, never see the exception."""
+    try:
+        run_forms_pipeline.main(forms_dir, profile_path, forms_out, contract_label, nra_ref, pack_yaml)
+        return None
+    except Exception as e:
+        return (f"C.1.1.1/C.1.2.3/A-Forms bundle: could not be produced ({type(e).__name__}: {e}) - "
+                "complete these 3 forms by hand before submitting; the rest of the pack is unaffected.")
+
+
 def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tender, work_dir,
                           financial_tpl=None, financial_hours_capture=None, logo_path=None,
                           vault_docs=None, cv_docs=None, fingerprint_store=None, subcontracting_plan=None):
@@ -389,7 +406,35 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
                                          "print it from Excel; the filled .xlsm is supplied with this pack")
 
     # 5. docx returnables: C.1.1.1, C.1.2.3, A-Forms + checklist + provenance
-    run_forms_pipeline.main(forms_dir, profile_path, forms_out, contract_label, nra_ref or "", pack_yaml)
+    #
+    # QA pass, 2026-12-14 (SANRAL pack rotation): this call had NO try/except
+    # at all - fill_a_forms.py's own header comment already flagged this
+    # exact gap on 2026-11-07 ("assemble_pack.py's call to run_forms_
+    # pipeline.main() ... has no try/except at all, so one bad character
+    # anywhere in this data still crashes the WHOLE SANRAL pack build"), but
+    # that pass only fixed the control-character crash ITSELF (_safe_text()
+    # in fill_a_forms.py/fill_docx_forms.py) - the structural gap this
+    # comment also named was never actually closed. Worse than the
+    # authority-letter step (Finding 562/PR #471, the step right below this
+    # one): an unguarded failure here loses not just this step's own output
+    # but the technical/financial sections already built in steps 1-4 above,
+    # each of which DOES already degrade gracefully on its own real failure
+    # (see the financial-print step's own try/except immediately above).
+    # Any other real exception (a malformed Word template, an unreadable
+    # pack.yaml, a python-docx structural error) still reaches here
+    # uncaught. Safe to swallow and continue: every downstream section that
+    # reads this step's own output files (A_Forms_FILLED.docx,
+    # C.1.2.3_Contract_Data_FILLED.docx, C.1.1.1_Form_of_Offer_FILLED.docx)
+    # already goes through docx_pdf(), which already returns None for a
+    # missing file, and sec() already turns a None pdf into a proper
+    # "omitted_reason" - these three sections were already correctly built
+    # to handle "never produced" without this fix; the field_provenance.json
+    # merge below already checks os.path.exists() first too. This fix only
+    # stops that NEVER-PRODUCED case from being "the whole pack, including
+    # everything already built" instead of "just these 3 forms."
+    forms_warning = _run_forms_pipeline_step(forms_dir, profile_path, forms_out, contract_label, nra_ref or "", pack_yaml)
+    if forms_warning:
+        warnings.append(forms_warning)
 
     # 6. Authority letter: the company's own choice (company_documents.py,
     # table company_document_templates) - its uploaded letter as-is, or its own
