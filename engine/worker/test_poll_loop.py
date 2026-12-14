@@ -449,6 +449,31 @@ def test_a_bridge_that_writes_invalid_utf8_does_not_crash_the_whole_cycle():
           "character, not a crash - and the OTHER bridge in the same cycle still runs")
 
 
+def test_non_positive_timeout_is_rejected_not_silently_accepted():
+    # QA pass, 2026-12-14 (worker/job-queue rotation, Finding 576):
+    # subprocess.communicate(timeout=<=0) raises TimeoutExpired immediately,
+    # confirmed directly - so a BridgeRunner built with timeout=0 (or
+    # negative) doesn't merely risk killing a slow bridge pass early, it
+    # kills EVERY bridge on EVERY cycle, forever, with no sign anything is
+    # wrong beyond a repeating "timed out" alert. Same family as
+    # poll_forever()'s own interval<=0 check and Finding 507/512's
+    # max_cycles/max_runtime<=0 checks - this was the one input in that
+    # family still unvalidated.
+    for bad in (0, -1, -30):
+        try:
+            run_bridges.BridgeRunner([("cv", CV_BRIDGE)], timeout=bad)
+            raise AssertionError(f"BridgeRunner(timeout={bad}) must raise, not silently accept it")
+        except ValueError as e:
+            assert "timeout" in str(e).lower(), str(e)
+
+    rc = subprocess.run([sys.executable, RUNNER, "--once", "--timeout", "0"], cwd=REPO_ROOT,
+                        capture_output=True, text=True)
+    assert rc.returncode != 0, f"--timeout 0 must be rejected at the CLI, got exit {rc.returncode}"
+    assert "timeout" in (rc.stdout + rc.stderr).lower(), rc.stdout + rc.stderr
+    print("PASS run_bridges.py: a non-positive --timeout/BridgeRunner(timeout=...) is rejected up front, "
+          "not left to silently kill every bridge pass on every cycle")
+
+
 if __name__ == "__main__":
     test_poll_forever_unit()
     test_max_runtime_uses_an_injectable_clock_not_the_real_one()
@@ -460,4 +485,5 @@ if __name__ == "__main__":
     test_timeout_kills_the_whole_process_group()
     test_a_bridge_that_fails_to_even_start_is_reported_not_silently_lost()
     test_a_bridge_that_writes_invalid_utf8_does_not_crash_the_whole_cycle()
+    test_non_positive_timeout_is_rejected_not_silently_accepted()
     print("All bridge-loop smoke tests passed.")
