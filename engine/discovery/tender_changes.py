@@ -429,11 +429,36 @@ def detect(releases, snapshots, cancelled=(), notices=(), first_run_late_docs=Tr
             system_alerts.record("tender_changes",
                                  f"Change detection failed for one listing ({key}): {type(e).__name__}: {e}",
                                  "warning", exc=e, context={"release_key": key, "source": r.get("source")})
-    events += cancellations(cancelled)
-    events += readvertisements(fresh, cancelled)
-    events += relistings(releases)
-    events += eskom_notices(notices, releases)
-    events += portal_bidders(portal_closed)
+    # QA pass, 2026-12-15 (discovery rotation, Finding 577): each of these 5
+    # calls processes EVERY release/cancelled-row/notice in one batch, with
+    # no per-item isolation of its own - unlike the per-release loop just
+    # above, which already wraps snapshot_of()/diff_listing()/disagreements()
+    # in a try/except per release for exactly this reason. One bad row
+    # anywhere in `cancelled`/`notices`/`portal_closed`/`releases` (a non-
+    # string buyer/title field - the identical bug class already fixed in
+    # cidb_tenders.py/transnet_etenders.py/etenders_national.py for other
+    # scraped fields, never swept to this file) used to raise straight out
+    # of detect() - discarding not just that one batch's own events, but
+    # EVERY new_snaps entry the per-release loop above had already built for
+    # every OTHER release this run, since detect() never reaches its own
+    # `return` statement. Confirmed directly: a single cancelled-tender row
+    # with buyer=12345 (an int, not a string) raised AttributeError out of
+    # readvertisements()'s own _title_key() and lost both other releases'
+    # already-computed snapshots in the same call. Each call now isolated
+    # the same way the per-release loop already is - a bad row in one
+    # source degrades that source's own change detection for this run, not
+    # every tender's snapshot update.
+    for label, fn in (("cancellations", lambda: cancellations(cancelled)),
+                      ("readvertisements", lambda: readvertisements(fresh, cancelled)),
+                      ("relistings", lambda: relistings(releases)),
+                      ("eskom_notices", lambda: eskom_notices(notices, releases)),
+                      ("portal_bidders", lambda: portal_bidders(portal_closed))):
+        try:
+            events += fn()
+        except Exception as e:
+            system_alerts.record("tender_changes",
+                                 f"Change detection failed for {label}(): {type(e).__name__}: {e}",
+                                 "warning", exc=e, context={"stage": label})
     # _event() returns None for a release with no real ocid/contract_number
     # (see its own guard) - absorb that here once, regardless of which
     # helper above produced it, rather than needing every one of this
