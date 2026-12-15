@@ -20074,3 +20074,24 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+## 2026-12-15: notify rotation (24th lap) - genuine negative
+
+**Area:** notify, 24th lap. Re-derived the rotation tally: all 7 areas tied at 2x each over the last 14 open PRs; CV/intake (#507) excluded as the immediately-preceding pick, notify had the lowest max open-PR-number (#501) among the remaining 6 - picked for this lap.
+
+**Process note.** Full pagination discipline applied: paged `state=open` across all 5 pages (`per_page=100`), confirmed 328 open PRs total, last page returning fewer than 100.
+
+**Already covered by an open PR, avoided entirely:** `send-compliance-digest.ts`/`send-corrigendum-alerts.ts`/`send-deadline-reminders.ts`/`send-discovered-tenders.ts`/`send-founder-digest.ts`/`send-onboarding-nudges.ts`/`send-operational-alerts.ts`/`send-returnables-digest.ts` (each already touched by at least one open PR, mostly the stable-pagination-tie-breaker family) and `daily_digest.py`/`send_digest_emails.py` (3 independent open PRs).
+
+**Two files with zero open-PR hits, read in full, correctly not escalated:**
+- `app/scripts/send-test-samples.ts` and `engine/intake/scenario_driver.py`'s own sibling pattern applies here too - a one-off developer verification tool (sends realistic SAMPLE emails to a manually-supplied address, never reads real company/tender rows, run by hand per its own usage comment). Its lack of a `main().catch()` wrapper (unlike every live sender script) is a dev-tool rough edge, not a production gap.
+- `engine/notify/record_heartbeat.py` (107 lines, full file) - already explicitly designed to "never raise" (same rule `system_alerts.record()` follows), confirmed every real failure path (missing env vars, HTTP error, any other exception) prints and returns `False` rather than propagating. No gap found.
+
+**Files read end to end, specifically hunting for a NEW bug, not re-treading the 23rd lap's own territory:**
+- `app/scripts/send-scout-alerts.ts` (the Tier 3 instant Quality Scout alert sender, zero open-PR hits) - traced its claim-first/batch-send-second/log-many ordering (an alert is only ever claimed once, regardless of whether the batch send itself succeeds), confirmed `sendTransactionalEmail()` (`lib/resendEmail.ts`) always resolves rather than throwing (its own internal try/catch), so a claimed-but-unsent alert can never go permanently unlogged. Considered whether its single unpaginated `system_alerts` read (`.order("last_seen_at", {ascending: false})`, no explicit `.range()`/`.limit()`) risks PostgREST's implicit 1000-row cap silently dropping rows - traced through and confirmed the DESC-by-recency ordering means any truncation would only ever drop the OLDEST, least-recently-active alerts, which `scoutAnomalyCandidates()`'s own `SCOUT_ANOMALY_MAX_AGE_MINUTES` filter already excludes anyway - safe by the combination of order + filter, not a reachable gap for this specific use.
+- `app/lib/emailTemplatesTier3.ts` (full file, `scoutAnomalyEmail()`/`scoutAnomalyBatchEmail()`/`founderDailyDigestEmail()`) - pure rendering, no new bug found.
+- `app/lib/scoutAnomalyAlerts.ts` - re-verified (not trusted from the 23rd lap's own one-line claim) `scoutAnomalyCandidates()`'s `Number.isNaN` guard on `last_seen_at` degrades a malformed date to "excluded", never a crash or false-positive include.
+
+**No new bug found this lap.**
