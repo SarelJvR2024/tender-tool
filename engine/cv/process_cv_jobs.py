@@ -528,7 +528,24 @@ def _now_iso():
 
 def poll_once(url, key, out_dir, quiet_when_empty=False):
     """One pass over the queue. Returns how many jobs this call handled."""
-    fail_stale_jobs(url, key)
+    # QA pass, 2026-12-15 (CV/intake rotation, Finding 579): fail_stale_jobs()
+    # sat here unguarded - a failure in ITS OWN read (a transient Supabase
+    # error on the "generating" stuck-job query, confirmed live below) raised
+    # straight out of this call, aborting this entire poll_once() BEFORE the
+    # real job-queue read just below ever ran. In --once mode (the default;
+    # what a cron entry or a person runs) that means every genuinely pending
+    # CV request - what a customer is actually waiting on - is skipped for
+    # the whole invocation, because an unrelated housekeeping sweep failed.
+    # Same "one bad step must not block the real work" rule this file's own
+    # per-job loop and fail_stale_jobs()'s own per-row guards already follow
+    # (and the identical gap found in tender_changes.py's detect(), Finding
+    # 577) - just one level higher here, since this is the ONE call that
+    # precedes the real work rather than a batch processed alongside it.
+    try:
+        fail_stale_jobs(url, key)
+    except Exception as e:
+        system_alerts.record("cv", f"The stale-reclaim sweep failed ({type(e).__name__}: {e}) - skipped for "
+                             "this pass, but pending CV jobs are still being processed below", "warning", exc=e)
     jobs = supabase_request_all(url, key, "generated_cvs?status=eq.requested&select=*&order=requested_at.asc")
     if not jobs and not quiet_when_empty:
         print("No pending generated_cvs jobs.")
