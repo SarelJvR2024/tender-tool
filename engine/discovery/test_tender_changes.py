@@ -319,6 +319,35 @@ def test_eskom_notice_matches_the_live_relisting_not_an_arbitrary_duplicate():
           orphan and orphan[0]["release_key"] == f"None:{ref}award", orphan)
 
 
+def test_one_bad_cancelled_row_does_not_lose_every_other_releases_snapshot():
+    print("QA pass, 2026-12-15 (discovery rotation, Finding 577): detect()'s per-release loop "
+          "already isolates snapshot_of()/diff_listing()/disagreements() per release, but its "
+          "5 batch-level calls (cancellations/readvertisements/relistings/eskom_notices/"
+          "portal_bidders) had no isolation of their own - a non-string buyer/title field in "
+          "ONE cancelled row (the identical bug class already fixed for other scraped fields in "
+          "cidb_tenders.py/transnet_etenders.py) used to raise straight out of detect(), losing "
+          "every OTHER release's already-built new_snaps entry too, since detect() never "
+          "reached its own return statement.")
+    releases = [_release(ocid="ocds-good-1", contract_number="A.001-001-2026/1F"),
+               _release(ocid="ocds-good-2", contract_number="A.002-001-2026/1F")]
+    bad_cancelled = [{"ocid": "ocds-bad", "source": "etenders_portal", "contract_number": "B.999-001-2026/1F",
+                      "buyer": 12345, "title": "Road works", "cancellation": {"cancelled_at": "2026-11-01T00:00:00+02:00"}}]
+    alerts = []
+    system_alerts.set_sink(lambda payload: alerts.append(payload))
+    try:
+        events, new_snaps = tc.detect(releases, {}, cancelled=bad_cancelled)
+    finally:
+        system_alerts.set_sink(None)
+    check("detect() does not raise - a bad cancelled row must not crash the whole run", True)
+    check("both OTHER releases still got their own new_snaps entry",
+          {"ocds-good-1", "ocds-good-2"} <= set(new_snaps.keys()), sorted(new_snaps.keys()))
+    check("the failure is recorded as a system alert, not silently swallowed",
+          len(alerts) == 1, f"{len(alerts)} alert(s): {alerts}")
+    if alerts:
+        check("alert names the real exception", "AttributeError" in alerts[0]["p_message"], alerts[0]["p_message"])
+        check("alert names which stage failed", "readvertisements" in alerts[0]["p_message"], alerts[0]["p_message"])
+
+
 def main():
     test_oscillating_closing_date_every_occurrence_reported()
     test_same_day_retry_still_deduplicates()
@@ -328,6 +357,7 @@ def main():
     test_cancelled_tab_fetch_failure_alerts_sarel()
     test_readvertisement_duplicate_title_picks_most_recent_cancellation()
     test_eskom_notice_matches_the_live_relisting_not_an_arbitrary_duplicate()
+    test_one_bad_cancelled_row_does_not_lose_every_other_releases_snapshot()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
