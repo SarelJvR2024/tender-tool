@@ -1028,6 +1028,17 @@ def main(argv=None):
     ap.add_argument("--max-cycles", type=int, default=None)
     ap.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
     args = ap.parse_args(argv)
+    # QA pass, 2026-12-15 (worker/job-queue rotation, Finding 578): every
+    # sibling bridge script (process_cv_jobs.py, extract_cv_fields.py,
+    # process_pack_jobs.py, process_onboarding_jobs.py, run_bridges.py)
+    # rejects a non-positive --interval here, before poll_forever() ever
+    # runs, with a clean argparse usage error. This script alone had no
+    # such check - confirmed directly: `--interval 0` fell all the way
+    # through to poll_forever()'s own ValueError, unhandled by any
+    # try/except in this file, producing a raw traceback and exit 1
+    # instead of the sibling scripts' `ap.error()` usage message and exit 2.
+    if args.interval <= 0:
+        ap.error("--interval must be a positive number of seconds")
     url, key = os.environ.get("NEXT_PUBLIC_SUPABASE_URL"), os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
     if not url or not key:
         print("ERROR: set NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY before running this.")

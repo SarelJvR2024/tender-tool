@@ -359,6 +359,34 @@ def test_gather_pack_inputs_signatory_fallback():
           "does not crash", signatory4 is None, signatory4)
 
 
+def test_non_positive_interval_is_rejected_with_a_clean_usage_error_not_a_raw_traceback():
+    print("main(): --interval 0/negative is rejected by argparse, like every sibling bridge script")
+    # Finding 578 (2026-12-15, worker/job-queue rotation): process_cv_jobs.py,
+    # extract_cv_fields.py, process_pack_jobs.py, process_onboarding_jobs.py
+    # and run_bridges.py all reject --interval<=0 with ap.error() before
+    # poll_forever() ever runs. This script alone had no such check, so
+    # --interval 0 fell through to poll_forever()'s own ValueError with no
+    # try/except anywhere in this file to catch it - a raw traceback and
+    # exit 1 instead of a clean usage message and exit 2.
+    import io
+    import contextlib
+    for bad in ("0", "-1", "-30"):
+        stderr = io.StringIO()
+        exited = None
+        with contextlib.redirect_stderr(stderr):
+            try:
+                pgj.main(["--loop", "--interval", bad])
+            except SystemExit as e:
+                exited = e.code
+            except ValueError as e:
+                exited = f"ValueError leaked out uncaught: {e}"
+        check(f"--interval {bad} exits via argparse (code 2), not an unhandled ValueError",
+              exited == 2, exited)
+        check(f"--interval {bad} prints the sibling scripts' own usage message",
+              "--interval must be a positive number of seconds" in stderr.getvalue(),
+              stderr.getvalue())
+
+
 def test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails():
     print("poll_once(): a crash on one job's own claim does not skip every OTHER pending job")
     # Finding (2026-11-04): process_job()'s own claim (client.update(...))
@@ -596,6 +624,7 @@ def main():
     test_within_malformed_completion_date_alert_carries_company_id()
     test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id()
     test_gather_pack_inputs_signatory_fallback()
+    test_non_positive_interval_is_rejected_with_a_clean_usage_error_not_a_raw_traceback()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
