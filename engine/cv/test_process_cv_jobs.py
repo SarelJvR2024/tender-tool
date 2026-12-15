@@ -410,6 +410,46 @@ def test_process_job_cleans_up_storage_when_a_later_upload_fails():
           len(removed) == 1 and removed[0] == [uploads[0]], (uploads, removed))
 
 
+def test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes():
+    print("poll_once(): a crash INSIDE fail_stale_jobs() (its own stale-reclaim read failing) "
+          "does not skip every pending CV job that cycle")
+    # Finding 579 (2026-12-15): fail_stale_jobs(url, key) sat at the top of
+    # poll_once() with no try/except of its own - unlike the per-row guards
+    # already inside fail_stale_jobs() itself (malformed claimed_at, a
+    # failed mark-failed write). A failure in its OWN read (a transient
+    # Supabase error on the "generating" stuck-job query) raised straight
+    # out of poll_once() BEFORE the real "requested" job-queue read below it
+    # ever ran - in --once mode (the default; what a cron entry or a person
+    # runs) that meant every genuinely pending CV request was skipped for
+    # the whole invocation, because an unrelated housekeeping sweep failed.
+    jobs = [{"id": "job-real", "format": "sanral_keyperson", "detail": "full",
+             "company_id": "c1", "person_id": "p1"}]
+
+    def flaky_request(url, key, method, path, body=None):
+        if method == "GET" and path.startswith("generated_cvs?status=eq.generating"):
+            raise RuntimeError("simulated transient Supabase 500 on the stale-reclaim read")
+        if method == "GET" and path.startswith("generated_cvs?status=eq.requested"):
+            return list(jobs)
+        if method == "PATCH" and "id=eq.job-real" in path and "status=eq.requested" in path:
+            return [{"id": "job-real"}]  # claim succeeds
+        return []
+
+    original_request, original_fetch = pcj.supabase_request, pcj.fetch_job_context
+    pcj.supabase_request = flaky_request
+    pcj.fetch_job_context = lambda url, key, job: (_ for _ in ()).throw(RuntimeError("stop before real work"))
+    alerts = []
+    original_record = pcj.system_alerts.record
+    pcj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        n = pcj.poll_once("u", "k", "/tmp/test_poll_once_fail_stale_crash_work_root")
+    finally:
+        pcj.supabase_request, pcj.fetch_job_context = original_request, original_fetch
+        pcj.system_alerts.record = original_record
+    check("poll_once() still reached and handled the real pending job, no crash", n == 1, n)
+    check("the stale-reclaim sweep's own failure is reported as its own alert, not silently lost",
+          any(a[0][0] == "cv" and "stale-reclaim" in a[0][1] for a in alerts), alerts)
+
+
 test_crash_sets_completed_at()
 test_fail_stale_jobs_survives_a_malformed_claimed_at()
 test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
@@ -417,6 +457,7 @@ test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id()
 test_adapt_person_row_carries_sacpcmp_date_through()
 test_adapt_person_row_carries_ecsa_and_sacpcmp_expiry_through()
 test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
+test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes()
 test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
 test_process_job_cleans_up_storage_when_a_later_upload_fails()
 
