@@ -1021,7 +1021,22 @@ def _safe_update(write, upload, what):
 
 
 def poll_once(url, key, quiet_when_empty=False, client_factory=default_llm_client):
-    fail_stale_uploads(url, key)
+    # QA pass, 2026-12-16 (CV/intake rotation, Finding 582): fail_stale_uploads()
+    # sat here with no guard of its own - a transient failure in ITS OWN first
+    # read (cv_uploads?status=eq.extracting - confirmed live: a simulated 500
+    # there raised straight out of poll_once() before the real
+    # extraction_requested read below ever ran) aborted this entire pass,
+    # skipping every genuinely-pending CV upload that cycle, not just the
+    # stale-reclaim sweep. Same shape as Finding 579 (process_cv_jobs.py's
+    # own poll_once()/fail_stale_jobs()) and Finding 581 (process_pack_jobs.py's
+    # process_pending()'s 4 pre-flight calls) - this sibling module's own
+    # equivalent pre-flight call had never been swept for it.
+    try:
+        fail_stale_uploads(url, key)
+    except Exception as e:
+        system_alerts.record("cv_extract", f"Stale-upload reclaim sweep failed: {type(e).__name__}: {e} - "
+                             "the real extraction queue below is still read and processed this cycle.",
+                             "warning", exc=e)
     uploads = supabase_request_all(
         url, key,
         "cv_uploads?status=eq.extraction_requested&mode=eq.ai_extract&select=*&order=created_at.asc")

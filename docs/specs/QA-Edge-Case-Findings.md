@@ -20074,3 +20074,44 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+### Finding 582 (CONFIRMED, FIXED): `extract_cv_fields.py`'s `poll_once()` called `fail_stale_uploads()` with no guard of its own - a transient failure in THAT sweep's own first read crashed the whole pass before the real CV-extraction queue was ever read
+
+**Area:** CV/intake rotation, 29th lap (the 28th lap was PR #514/Finding 579, `process_cv_jobs.py`'s own `poll_once()`/`fail_stale_jobs()` fix).
+
+**How this was found.** Finding 579's own write-up explicitly flagged the identical unguarded-pre-flight-call shape as present in three worker/job-queue-area sibling files (`process_pack_jobs.py`, `process_general_jobs.py`, `process_narrative_jobs.py`); `process_pack_jobs.py`'s own instance was fixed this session as Finding 581 (PR #519), and the other two remain open forward leads for that rotation area, not this one. Picked CV/intake's own second pipeline (`engine/cv/extract_cv_fields.py`, the CV-upload AI-extraction bridge, distinct from `process_cv_jobs.py`'s CV-*generation* bridge already fixed by Finding 579) to check for the same shape independently, since nobody had checked whether this sibling module - which already has its own, very thoroughly hardened per-row stale-reclaim loop (Finding 461 fixed exactly that) - had the same gap one level up, at the call site.
+
+It did. `poll_once()` (line ~1023):
+```python
+def poll_once(url, key, quiet_when_empty=False, client_factory=default_llm_client):
+    fail_stale_uploads(url, key)
+    uploads = supabase_request_all(
+        url, key,
+        "cv_uploads?status=eq.extraction_requested&mode=eq.ai_extract&select=*&order=created_at.asc")
+```
+`fail_stale_uploads(url, key)` sits with no `try/except` of its own. Inside it, its own first read - the call that builds the `for` loop's own iterable, `supabase_request_all(url, key, "cv_uploads?status=eq.extracting&select=id,company_id,extraction_claimed_at")` - ALSO sits with no guard. Finding 461's own per-ROW guards (confirmed, well-tested) only protect what happens once that read has already succeeded; they never protected the read itself. A transient failure there (a network blip, a 500 from PostgREST) raises straight out of `fail_stale_uploads()`, straight out of `poll_once()`, before `uploads = supabase_request_all(...)` - the real pending-extraction-request queue - is ever read.
+
+**Confirmed real and reachable by actually running the code, not just reading it.** Monkeypatched `supabase_request_all` to raise `RuntimeError` on exactly the `status=eq.extracting` path (the stale-reclaim sweep's own read) and succeed on everything else, then called the real, unmodified `poll_once()`:
+```
+CRASHED: RuntimeError simulated transient 500 on the stale-reclaim read
+calls made before crash: ['cv_uploads?status=eq.extracting&select=id,company_id,extraction_claimed_at']
+```
+Confirmed: the real `extraction_requested` read never happened. Every genuinely-pending CV-extraction request (a person uploading their CV for AI field-extraction) would be silently skipped for that entire poll cycle, for a failure that has nothing to do with any of those real uploads.
+
+**Fix.** Wrapped the `fail_stale_uploads(url, key)` call itself in `try/except`, recording a `system_alerts` warning and continuing to the real queue read - the same pattern this session's Finding 581 used for `process_pack_jobs.py`'s own pre-flight calls. `fail_stale_uploads()`'s own internal per-row guards (Finding 461) are untouched; this adds the one guard that was still missing, one level up.
+
+**Verified red-then-green, myself, real output, no shell pipe hiding the exit code.** Added `test_poll_once_survives_fail_stale_uploads_itself_failing()` to `engine/cv/test_extract_cv_fields.py`, right after the existing `test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()` (Finding 461's own test), using a `RaisingOnStaleReclaimRead(MemoryDb)` stand-in that raises on exactly the stale-reclaim read, then proves the real queue was still reached by having `poll_once()`'s own `client_factory` raise `SetupError` from inside the per-upload loop over the real queue - which could only happen if that loop was ever entered.
+- **RED** (`git stash push -q -- engine/cv/extract_cv_fields.py`, production file only reverted, new test kept): ran the test directly → real, unguarded `RuntimeError` traceback through `fail_stale_uploads()` → `poll_once()`, exactly as reasoned through above, never reaching the per-upload loop.
+- **GREEN** (`git stash pop -q`, fix restored): same test → passes; the stale-reclaim failure is reported as its own alert, and `poll_once()` goes on to raise `x.SetupError` from the real per-upload loop (proving the real queue was read and iterated).
+
+**Regression, run myself.** `python3 engine/cv/test_extract_cv_fields.py` (full suite, all tests including the new one) - exit **0**, `ALL PASSED`. `engine/worker/test_poll_loop.py` - exit **0**, all bridge-loop smoke tests passed, unaffected (this fix touches only `extract_cv_fields.py`'s own `poll_once()`).
+
+**Risk-factor assessment.** No RLS, no migration - touches `engine/cv/extract_cv_fields.py` and its own test file, plus these docs; zero `.sql`. No money/payment path. No hard-stop/disqualification gate. Not a correctness fix to a submission document - this bridge only ever proposes CV field values for a human to review (`cv_extraction_results.review_status = 'pending_review'`); nothing it touches is ever submitted unreviewed. Not one of the six named high-risk Python files. Opened as its own PR regardless, per the current blanket "every fix, however small, goes on its own PR" guardrail.
+
+**Mandatory open-PR cross-check, done before writing the fix and again immediately before pushing.** Full 4-page pagination (`gh api -X GET repos/sareljvr2024/tender-tool/pulls -f state=open -f per_page=100 -f page=N`, N=1..4) confirmed 341 open PRs; title grep for `extract_cv_fields` and body search (`gh api -X GET search/issues -f q='repo:sareljvr2024/tender-tool is:pr is:open "fail_stale_uploads"'`) surfaced only PR #458 (`supabase_request_all()`'s own pagination tie-breaker) and two unrelated `validate_proposal()` fixes (#382, #375) - verified via `gh api repos/.../pulls/458/files` and its own diff hunk headers that #458 touches only `supabase_request_all()`'s own body (lines ~98-130), never `poll_once()`'s or `fail_stale_uploads()`'s own call-site structure. No open PR touches this exact gap. Re-checked immediately before pushing: unchanged.
+
+**Numbering note.** `git fetch origin main` at the start of this pass → HEAD unchanged at `090b07e`. 581 confirmed as the highest Finding number claimed by any open PR (#519). **582 confirmed next-free.**
+
+**Backlog status.** No new standing item opened - fixed, not deferred. Two forward leads from Finding 579 remain genuinely open, in the worker/job-queue rotation area, not this one: `process_general_jobs.py`'s and `process_narrative_jobs.py`'s own `poll_once()` each still have the single unguarded `fail_stale_jobs()` call, confirmed present and unclaimed as of this lap. Worth noting for a future CV/intake lap too: this same "pre-flight call sits unguarded one level above an already-well-guarded per-row loop" shape is worth checking for in any OTHER bridge this codebase has, not assuming a module is safe just because its own inner loop is already hardened.
