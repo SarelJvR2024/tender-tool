@@ -289,7 +289,21 @@ def normalize(release):
         "portal_id": tender.get("id"),
         "title": sh.strip_title_artifacts(tender.get("description")) or bid_number,
         "description": tender.get("description"),
-        "buyer": buyer.get("name"),
+        # QA pass, 2026-12-16 (discovery rotation, 29th lap, Finding 580): this used to be a
+        # bare `buyer.get("name")` - every OTHER reader's own buyer field already goes through
+        # sh.clean() (etenders_portal.py's own normalize(), the one other reader whose buyer
+        # comes from scraped/API data rather than a hardcoded string) before gov_sources.py ever
+        # sees it. A malformed real-world OCDS release whose buyer.name is some non-string value
+        # (confirmed directly: {"name": 12345}) skipped that guard here, and gov_sources.py's own
+        # ref_keys()/_find() both do `re.search(pattern, r.get("buyer") or "", re.I)` - `or ""`
+        # only catches falsy buyer values, not a truthy non-string one, so `re.search()` raised
+        # TypeError. That isn't just a lost release: gov_sources.merge() calls ref_keys() on every
+        # merged release with no per-release try/except of its own, so ONE malformed OCDS buyer
+        # crashed the entire merge() call, discarding every OTHER source's already-fetched
+        # releases for that run too - this one path is the OCDS fallback (etenders_ocds), used
+        # whenever the primary eTenders portal read fails, so it would fail at exactly the moment
+        # discovery is already relying on its fallback.
+        "buyer": sh.clean(buyer.get("name")),
         "procurement_category": tender.get("mainProcurementCategory"),
         "closing_date": closing_date,
         "opening_date": period.get("startDate"),
