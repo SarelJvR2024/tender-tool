@@ -697,6 +697,54 @@ def test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload
           f"the failed reclaim is reported as its own alert naming the upload it couldn't reclaim ({alerts})")
 
 
+class RaisingOnStaleReclaimRead(MemoryDb):
+    """Raises on fail_stale_uploads()'s own first read (cv_uploads?status=
+    eq.extracting), then behaves like a normal MemoryDb for everything else -
+    including poll_once()'s own real extraction_requested read right after."""
+    def request(self, url, key, method, path, body=None):
+        if method == "GET" and path.startswith("cv_uploads?status=eq.extracting"):
+            raise RuntimeError("simulated transient 500 on the stale-reclaim read")
+        return super().request(url, key, method, path, body)
+
+
+def test_poll_once_survives_fail_stale_uploads_itself_failing():
+    print("5e. poll_once(): a failure in fail_stale_uploads() itself (not one stale row - the "
+          "sweep's own first read) doesn't abort the real extraction_requested read (Finding 582)")
+    # Finding 582: fail_stale_uploads() sat in poll_once() with no guard of its own - unlike
+    # Finding 461's already-fixed per-ROW guards inside the sweep, a failure in the sweep's OWN
+    # first read (confirmed live: a simulated 500 there) raised straight out of poll_once(),
+    # before the real extraction_requested queue below it was ever read. Same shape as Finding
+    # 579 (process_cv_jobs.py's own poll_once()/fail_stale_jobs()) and Finding 581
+    # (process_pack_jobs.py's process_pending()'s 4 pre-flight calls).
+    db = RaisingOnStaleReclaimRead({})
+    db.tables["cv_uploads"] = [
+        {"id": "u1", "company_id": "c1", "person_id": "p1", "mode": "ai_extract",
+         "status": "extraction_requested", "created_at": "1",
+         "storage_path": "c1/people/p1/uploads/x.docx"},
+    ]
+    alerts = []
+    real_request, real_record = x.supabase_request, x.system_alerts.record
+    x.supabase_request = db.request
+    x.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        def no_key():
+            raise x.SetupError("ANTHROPIC_API_KEY is not set")
+        try:
+            x.poll_once("u", "k", quiet_when_empty=True, client_factory=no_key)
+            check(False, "missing key should still stop the pass (unrelated to this fix)")
+        except x.SetupError:
+            pass
+    finally:
+        x.supabase_request = real_request
+        x.system_alerts.record = real_record
+    check(any(a[0][0] == "cv_extract" and "Stale-upload reclaim sweep failed" in a[0][1] for a in alerts),
+          f"the stale-reclaim sweep's own failure is reported as its own alert ({alerts})")
+    # SetupError from the real queue's own client_factory proves poll_once() reached PAST the
+    # stale-reclaim failure and attempted the real uploads - if fail_stale_uploads() had aborted
+    # the whole pass (the bug), no SetupError could have been raised at all (it comes from inside
+    # the per-upload loop over the real queue), and the test above would have failed the other way.
+
+
 def test_safe_update_alert_carries_company_id():
     print("5d. _safe_update(): its own 'could not {what}' alert carries company_id too")
     # Finding 188 (2026-11-07): same gap as fail_stale_uploads()'s own 3
@@ -850,6 +898,7 @@ def main():
         test_fail_stale_uploads_self_heals_a_row_whose_result_was_already_written()
         test_fail_stale_uploads_alerts_carry_company_id()
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
+        test_poll_once_survives_fail_stale_uploads_itself_failing()
         test_safe_update_alert_carries_company_id()
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
