@@ -205,6 +205,65 @@ def test_process_pending_does_not_abort_the_whole_pass_when_one_jobs_claim_fails
           any(a[0][0] == "pack" and a[0][2] == "error" and "job-flaky" in a[0][1] for a in alerts), alerts)
 
 
+class RaisingOnFirstSelect(FakeClient):
+    """Models a transient Supabase/network failure on fail_stale_jobs()'s
+    own first read (its "generating" stuck-job query) - the exact call
+    process_pending() makes FIRST, before sync_tender_requirements()/
+    sync_b7_setup()/sync_position_suggestions() and the real pending-pack
+    read. Every later select() call succeeds normally."""
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.selects = 0
+
+    def select(self, table, filters=None, order=None):
+        self.selects += 1
+        if self.selects == 1:
+            raise RuntimeError("simulated transient Supabase failure reading stale 'generating' rows")
+        return super().select(table, filters, order)
+
+
+def test_process_pending_does_not_abort_the_whole_pass_when_fail_stale_jobs_itself_fails():
+    print("process_pending(): a failure in fail_stale_jobs()'s OWN read (not a bad row inside it) "
+          "must not abort the whole pass before the real pending-pack read ever runs")
+    # QA pass, 2026-12-16 (worker/job-queue rotation, Finding 581): fail_stale_jobs(),
+    # sync_tender_requirements(), sync_b7_setup() and sync_position_suggestions() are
+    # process_pending()'s own 4 pre-flight calls, run bare before the real
+    # pack_generation_jobs read. A failure on any one of THEIR OWN first
+    # client.select() (not a bad row inside their own loop, already guarded)
+    # used to propagate straight out of process_pending(), so a genuinely
+    # pending SANRAL pack request - what a customer is actually waiting on -
+    # was skipped for the whole invocation because an unrelated housekeeping
+    # read failed. Same shape Finding 579 fixed in process_cv_jobs.py's
+    # poll_once(), one call site up from there.
+    rows = [
+        {"id": "job-pending", "status": "requested", "engine": "sanral", "requested_at": "1",
+         "company_id": "co-a", "tender_id": "t-a"},
+    ]
+    client = RaisingOnFirstSelect(rows)
+    attempted = []
+    real_process_job = ppj.process_job
+
+    def recording_process_job(client, job, work_root, keep=False):
+        attempted.append(job["id"])
+        return None
+    ppj.process_job = recording_process_job
+    alerts = []
+    real_record = ppj.system_alerts.record
+    ppj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        n = ppj.process_pending(client, "/tmp/test_process_pending_fail_stale_work_root")
+    finally:
+        ppj.process_job = real_process_job
+        ppj.system_alerts.record = real_record
+    check("process_pending() does not crash - it returns the real job count instead",
+          n == 1, n)
+    check("the genuinely pending pack job is still reached and attempted despite the "
+          "pre-flight read failure", attempted == ["job-pending"], attempted)
+    check("the pre-flight failure is reported by name, not silently swallowed",
+          any(a[0][0] == "pack" and a[0][2] == "warning" and "fail_stale_jobs" in a[0][1] for a in alerts),
+          alerts)
+
+
 def test_supabase_rest_rpc_posts_to_rpc_endpoint_and_parses_the_response():
     print("SupabaseRest.rpc(): posts to /rest/v1/rpc/<fn> with the args as the body and parses "
           "the JSON response - send_pack_ready_email() calls company_notification_recipients/"
@@ -819,6 +878,7 @@ def main():
     test_fail_stale_jobs_recovers_a_stuck_sanral_job_and_survives_a_malformed_one()
     test_adapt_person_carries_sacnasp_and_sagc_through()
     test_process_pending_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
+    test_process_pending_does_not_abort_the_whole_pass_when_fail_stale_jobs_itself_fails()
     test_supabase_rest_rpc_posts_to_rpc_endpoint_and_parses_the_response()
     test_supabase_rest_select_paginates_past_postgrests_own_db_max_rows_cap()
     test_process_job_sends_the_pack_ready_email_on_success()

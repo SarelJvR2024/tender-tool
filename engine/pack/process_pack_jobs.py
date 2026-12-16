@@ -1250,10 +1250,26 @@ def sync_position_suggestions(client, today=None):
 
 def process_pending(client, work_root, keep=False, quiet_when_empty=False):
     os.makedirs(work_root, exist_ok=True)
-    fail_stale_jobs(client)
-    sync_tender_requirements(client, work_root)
-    sync_b7_setup(client, work_root)
-    sync_position_suggestions(client)
+    # QA pass, 2026-12-16 (worker/job-queue rotation, Finding 581): these 4
+    # pre-flight calls sat here unguarded - a failure in ANY ONE of their own
+    # first reads (e.g. a transient Supabase error on fail_stale_jobs()'s own
+    # "generating" query, confirmed live below) raised straight out of THIS
+    # call, aborting process_pending() entirely before the real pending-pack
+    # read just below ever ran. Each function's own docstring already
+    # promises a per-item failure inside it "never stops the pack jobs below"
+    # - that only covers a bad row INSIDE the loop, not a failure on the
+    # function's own first client.select(). Same shape Finding 579 fixed one
+    # call site up in process_cv_jobs.py's poll_once(); applied here to all
+    # 4 of this function's own pre-flight calls, not just fail_stale_jobs().
+    for label, fn in (("fail_stale_jobs", lambda: fail_stale_jobs(client)),
+                       ("sync_tender_requirements", lambda: sync_tender_requirements(client, work_root)),
+                       ("sync_b7_setup", lambda: sync_b7_setup(client, work_root)),
+                       ("sync_position_suggestions", lambda: sync_position_suggestions(client))):
+        try:
+            fn()
+        except Exception as e:
+            system_alerts.record("pack", f"{label}() failed ({type(e).__name__}: {e}) - skipped for this pass, "
+                                 "but pending SANRAL pack jobs are still being processed below", "warning", exc=e)
     jobs = client.select("pack_generation_jobs", {"status": "requested", "engine": ENGINE}, order="requested_at.asc")
     if not jobs and not quiet_when_empty:
         print("No pending pack_generation_jobs.")
