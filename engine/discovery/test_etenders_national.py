@@ -129,11 +129,39 @@ def test_normal_multi_page_success_unaffected():
           [r["id"] for r in result] == ["a", "b", "c"], result)
 
 
+# --- Finding 580: normalize()'s buyer field must always be a string --------
+
+def test_normalize_buyer_name_coerced_to_string_not_passed_through_raw():
+    print("normalize: malformed OCDS release with a non-string buyer.name")
+
+    ocds_release = {
+        "ocid": "test-ocid",
+        "tender": {
+            "id": "T1", "title": "RFX1", "description": "Supply of widgets",
+            "tenderPeriod": {"endDate": "2027-01-01T00:00:00Z", "startDate": "2026-12-01T00:00:00Z"},
+            "documents": [],
+        },
+        "buyer": {"name": 12345},  # real-world malformed value, not a string
+    }
+    r = en.normalize(ocds_release)
+    check("buyer is coerced to a string, not left as the raw int",
+          r["buyer"] == "12345" and isinstance(r["buyer"], str), r["buyer"])
+
+    import gov_sources as gs
+    rel = gs.ocds_to_release(r)
+    try:
+        keys = gs.ref_keys(rel)
+        check("gov_sources.ref_keys() no longer raises on this release", True)
+    except TypeError as e:
+        check("gov_sources.ref_keys() no longer raises on this release", False, str(e))
+
+
 if __name__ == "__main__":
     test_total_fetch_failure_raises_not_silently_empty()
     test_partial_success_after_some_pages_still_returns_what_it_has()
     test_genuine_zero_releases_does_not_raise()
     test_normal_multi_page_success_unaffected()
+    test_normalize_buyer_name_coerced_to_string_not_passed_through_raw()
 
     if FAILS:
         print(f"\n{len(FAILS)} FAILURE(S): {FAILS}")
