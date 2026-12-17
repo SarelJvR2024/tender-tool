@@ -20074,3 +20074,60 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+### Notify rotation, 27th lap - genuine negative (2026-12-17)
+
+**Area:** Notify (`engine/notify/send_pack_ready_email.py`, `engine/notify/send_digest_emails.py`,
+`app/scripts/render-pack-ready-email.ts`, `app/lib/emailTemplatesTier1.ts`'s `packReadyEmail()`,
+`app/lib/dates.ts`'s `formatDate()`/`formatDateTime()`/`formatClosingDateTime()`).
+
+**How this was found.** Notify's own rotation turn (26th lap, PR #522, covered `resendEmail.ts`,
+`emailBrand.ts`, `notifications.ts`'s `getNotifications()`, `notificationEngine.ts`'s
+`sendNotification()`). This lap searched for genuinely fresh ground across the rest of the
+notify area rather than re-treading those: enumerated every email/notify/alert/digest-named file
+under `app/lib`, `app/scripts`, `engine/notify`, `engine/alerts`, then checked each candidate's
+own mention count in this doc to find the least-mined ones. Most `app/scripts/send-*.ts` files
+and `engine/notify/send_digest_emails.py` turned out to be extremely heavily mined already (30-58
+mentions each, individually read and swept across many prior passes for the 1000-row pagination-
+cap bug class, the WAF/User-Agent bug class, and several per-field rendering fixes) - confirmed by
+reading the relevant prior write-ups rather than trusting the mention count alone. Read
+`send_pack_ready_email.py` end to end (206 lines, full file): every documented bug class this
+session has found this cycle (unguarded pre-flight/housekeeping call crashing the whole
+invocation; unisolated batch/loop write) is already explicitly guarded here, with its own
+in-code comment citing the exact prior finding that closed it (API-key check before claiming,
+2026-10-28; claim moved to immediately before the first send, 2026-10-30; per-recipient
+`record_notification_sent()` isolated inside its own try/except, 2026-11-05). Read
+`send_digest_emails.py` end to end (481 lines, full file) with the same lens - identical result:
+`send_one()` never raises by contract, the per-digest loop in `main()` has its own try/except
+specifically added (2026-10-20) after a malformed entry used to abort the whole batch, and
+`mark_delivered_items()` is itself gated on a confirmed `sent` status and fails open with a clear
+system_alerts warning rather than losing anything.
+
+Traced `page_count` (the one `packReadyEmail()` argument that gets rendered via a bare
+`String(opts.pageCount)` with no null-fallback, unlike every other field in that template) all
+the way from `pdf_merge.py`'s `_assemble()` (where it is `total`, a plain sum of real integer
+`_page_count()` calls) through both of its real callers (`process_pack_jobs.py`'s
+`manifest["page_count"]`, `process_general_jobs.py`'s `pm["page_count"]`) - always a real,
+already-computed integer by the time either reaches `send_pack_ready_email()`; confirmed by
+tracing every "page_count" hit across `engine/general/` and `engine/pack/` that no code path can
+leave it `None`/missing. Read `render-pack-ready-email.ts` (44 lines, full file) - both its
+`JSON.parse` and its `packReadyEmail()` call are wrapped in their own try/except with the
+documented stdout/stderr/exit-code contract the Python caller already expects. Read `dates.ts`'s
+own `formatDate()`/`formatDateTime()`/`formatClosingDateTime()` (lines 1-50) - each is
+independently null/NaN-guarded (`if (!dateStr) return null`, `if (Number.isNaN(d.getTime()))
+return null`), and every caller across `emailTemplatesTier0.ts`/`Tier1.ts`/`Tier2.ts`/`Tier3.ts`
+already uses the `formatDate(x) ?? x` fallback pattern consistently - not the Finding-586 shape
+(a guard applied to one caller but never swept to a sibling); here every caller already carries
+its own fallback.
+
+No new bug found - **genuine negative**.
+
+**Mandatory open-PR cross-check, done before writing this entry and again immediately before
+pushing.** 349 open PRs confirmed via 4-page pagination (`100+100+100+49`). Title/body search for
+`send_pack_ready_email.py`, `send_digest_emails.py` and `render-pack-ready-email.ts` turned up
+only prior genuine-negative notify-rotation docs PRs (no code overlap) and PRs for already-
+distinct, already-accounted-for prior fixes (one Docker-image/node-binary infra fix, three for
+`daily_digest.py`'s own seen-store/`document_expiry_signals()` gating), none of which touch the
+functions read this lap: `packReadyEmail()`, `_send_via_resend()`, `send_one()`,
+`mark_delivered_items()`, or `formatDate()`/`formatDateTime()`. No open PR claims the code
+actually read and checked this lap.
