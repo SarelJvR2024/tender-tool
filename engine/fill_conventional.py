@@ -11,7 +11,7 @@ Form B7 targeted-enterprise cells are unlocked but not yellow).
 """
 import sys, yaml, datetime
 import sanral_b7
-from sanral_fill import Workbook, split, n2col, col2n, set_dropdown_for, projects_for_block, fill_company_front, _log
+from sanral_fill import Workbook, split, n2col, col2n, set_dropdown_for, set_date_for, projects_for_block, fill_company_front, _log
 
 T = "TEND 1X"
 
@@ -91,8 +91,10 @@ def fill_person(wb, base, person, projects_lib, slot=None, log=None):
         proj = f"{person['name']}, project '{str(pr.get('client_and_number') or '').replace(chr(10), ' / ')}'"
         set_dropdown_for(wb, T, f"C{r}", pr["client_type"], proj, "client type")
         set_dropdown_for(wb, T, f"F{r}", pr["project_type"], proj, "project type")
-        wb.set_date(T, f"P{r}", pr["start"])
-        wb.set_date(T, f"P{base + B['proj_end_first'] + i}", pr["end"])
+        note = set_date_for(wb, T, f"P{r}", pr.get("start"), proj, "project start date")
+        if note: notes.append(note)
+        note = set_date_for(wb, T, f"P{base + B['proj_end_first'] + i}", pr.get("end"), proj, "project end date")
+        if note: notes.append(note)
         wb.set_value(T, f"I{r}", pr["value_rm"])
         wb.set_value(T, f"J{r}", pr["position_held"])
         set_dropdown_for(wb, T, f"K{r}", pr["position_code"], proj, "position held (code)")

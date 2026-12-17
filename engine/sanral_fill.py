@@ -468,6 +468,34 @@ def set_dropdown_for(wb, sheet, ref, label, who, what, fix_where="the People pag
                          + (f" ({opts})" if opts else "") + f" - correct it on {fix_where} (template cell {sheet}!{ref}).") from e
 
 
+def set_date_for(wb, sheet, yref, d, who, what, fix_where="the People page"):
+    """wb.set_date() with a None guard (QA pass, 2026-12-17, Finding 586):
+    wb.set_date() calls .year/.month/.day on whatever it is given with no
+    None guard, and a project's start_date/end_date (projects.start_date/
+    end_date, both nullable - confirmed via 0001_init_schema.sql, and never
+    required by confirm_pack.py's own "missing" check, unlike this same
+    project row's client_type/project_type/position_code/contact_number)
+    genuinely reaches here as None for a real project with no date on file.
+    Until this fix, that crashed the ENTIRE pack-generation job with a raw
+    AttributeError: 'NoneType' object has no attribute 'year' - the identical
+    shape Finding 388 already fixed for fill_person()'s own qualification
+    dates (highest_graduated/initial_graduated), never swept to this sibling
+    call. Unlike set_dropdown_for()'s FieldError (a genuinely required
+    dropdown value), a missing project date is treated the same as every
+    other optional field this pipeline fills: simply not written - the
+    template's own shipped default is left untouched (a Year/Month/Day
+    dropdown triplet has no "blank" option, the same "leave as shipped"
+    shape as fill_company_front()'s own C33 default) - noted, not a
+    refusal, since confirm_pack.py's own design already decided this
+    project is fine to include without one. Returns a note (or None when
+    `d` is set)."""
+    if d is None or (isinstance(d, str) and not d.strip()):
+        return (f"{who}: {what} is not recorded - {sheet}!{yref} is left exactly as SANRAL shipped it; "
+                f"add it on {fix_where} if you have it.")
+    wb.set_date(sheet, yref, d)
+    return None
+
+
 def fits_dropdown(wb, sheet, ref, label):
     """Does `label` match one of this dropdown's own options (case/space
     insensitive, toll-code spellings aliased)? Returns (fits, options)."""
