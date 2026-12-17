@@ -7,7 +7,7 @@ in a reusable library section, so the next tender only needs a new
 """
 import sys, yaml, datetime
 import sanral_b7
-from sanral_fill import Workbook, split, n2col, col2n, set_dropdown_for, projects_for_block, fill_company_front, _log
+from sanral_fill import Workbook, split, n2col, col2n, set_dropdown_for, set_date_for, projects_for_block, fill_company_front, _log
 
 T = "TEND 1X"
 
@@ -62,8 +62,10 @@ def fill_person(wb, base, person, projects_lib, slot=None, log=None):
         set_dropdown_for(wb, T, f"K{r}", pr["position_code"], proj, "position held (code)")
         wb.set_value(T, f"L{r}", pr["contact"])
         wb.set_value(T, f"M{r}", pr["contact_number"])
-        wb.set_date(T, f"P{r}", pr["start"])
-        wb.set_date(T, f"P{base + B['proj_end_first'] + i}", pr["end"])
+        note = set_date_for(wb, T, f"P{r}", pr.get("start"), proj, "project start date")
+        if note: notes.append(note)
+        note = set_date_for(wb, T, f"P{base + B['proj_end_first'] + i}", pr.get("end"), proj, "project end date")
+        if note: notes.append(note)
     q = person["qualifications"]
     who = person["name"]
     set_dropdown_for(wb, T, at(B["employment"], base), person["employment"], who, "employment type")
