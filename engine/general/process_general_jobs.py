@@ -992,7 +992,25 @@ def process_job(client, job, work_root, fetch=None):
 
 
 def poll_once(client, work_root, fetch=None):
-    fail_stale_jobs(client)
+    # QA pass, 2026-12-17 (worker/job-queue rotation, Finding 585): fail_stale_jobs()
+    # sat here unguarded - a failure in ITS OWN read (a transient Supabase
+    # error on the "generating" stuck-job query) raised straight out of this
+    # call, aborting this entire poll_once() BEFORE the real job-queue read
+    # just below it ever ran. Every genuinely pending general-engine job was
+    # skipped for the whole invocation, because an unrelated housekeeping
+    # sweep failed. Same "one bad step must not block the real work" rule
+    # this file's own per-job loop and fail_stale_jobs()'s own per-row guards
+    # already follow - just one level higher here, since this is the ONE
+    # call that precedes the real work rather than a batch processed
+    # alongside it. Identical shape already fixed for process_cv_jobs.py
+    # (Finding 579), process_pack_jobs.py (Finding 581) and
+    # extract_cv_fields.py (Finding 582) - never swept to this sibling bridge.
+    try:
+        fail_stale_jobs(client)
+    except Exception as e:
+        system_alerts.record("general", f"The stale-reclaim sweep failed ({type(e).__name__}: {e}) - skipped "
+                             "for this pass, but pending general-engine jobs are still being processed below",
+                             "warning", exc=e)
     jobs = client.select(JOBS_TABLE, {"engine": ENGINE, "status": "requested"}, order="requested_at.asc")
     if not jobs:
         print("No pending general engine jobs.")

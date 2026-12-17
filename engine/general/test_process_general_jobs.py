@@ -401,6 +401,52 @@ def test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails():
           any(a[0][0] == "general" and a[0][2] == "error" and "job-flaky" in a[0][1] for a in alerts), alerts)
 
 
+class RaisingOnStaleReclaimSelect(FakeClient):
+    """Models a transient Supabase failure hitting fail_stale_jobs()'s own
+    read (the status='generating' query) - not a malformed row, a
+    connection/500 failure on the select() call itself. Every other
+    select() (in particular poll_once()'s own status='requested' read)
+    succeeds normally."""
+    def select(self, table, filters=None, order=None):
+        if (filters or {}).get("status") == "generating":
+            raise RuntimeError("simulated transient Supabase 500 on the stale-reclaim read")
+        return super().select(table, filters, order)
+
+
+def test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes():
+    print("poll_once(): a crash INSIDE fail_stale_jobs() (its own stale-reclaim read failing) "
+          "does not skip every pending general-engine job")
+    # Finding 585 (2026-12-17, worker/job-queue rotation): fail_stale_jobs(client)
+    # sat at the top of poll_once() with no try/except of its own - unlike the
+    # per-row guards already inside fail_stale_jobs() itself (malformed
+    # started_at, a failed mark-failed write). A failure in its OWN read (a
+    # transient Supabase error on the "generating" stuck-job query) raised
+    # straight out of poll_once() BEFORE the real "requested" job-queue read
+    # just below it ever ran - every genuinely pending general-engine job was
+    # skipped for the whole invocation, because an unrelated housekeeping
+    # sweep failed. Same shape as Finding 579 (process_cv_jobs.py), Finding
+    # 581 (process_pack_jobs.py) and Finding 582 (extract_cv_fields.py) -
+    # never swept to this sibling bridge.
+    rows = [
+        {"id": "job-real", "status": "requested", "engine": "general", "kind": "extract_requirements",
+         "requested_at": "1", "company_id": "co-a", "tender_id": "t-a"},
+    ]
+    client = RaisingOnStaleReclaimSelect(rows)
+    real_process_job = pgj.process_job
+    pgj.process_job = lambda client, job, work_root, fetch=None: True
+    alerts = []
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        n = pgj.poll_once(client, "/tmp/test_poll_once_fail_stale_crash_work_root")
+    finally:
+        pgj.process_job = real_process_job
+        pgj.system_alerts.record = real_record
+    check("poll_once() still reached and handled the real pending job, no crash", n == 1, n)
+    check("the stale-reclaim sweep's own failure is reported as its own alert, not silently lost",
+          any(a[0][0] == "general" and "stale-reclaim" in a[0][1] for a in alerts), alerts)
+
+
 def test_supabase_select_paginates_past_postgrests_own_db_max_rows_cap():
     print("Supabase.select(): a table with more rows than PostgREST's own db-max-rows cap "
           "(Finding 252 - the same cap already fixed for app/'s .select()/.rpc() reads, "
@@ -597,6 +643,7 @@ def main():
     test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id()
     test_gather_pack_inputs_signatory_fallback()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
+    test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
 
