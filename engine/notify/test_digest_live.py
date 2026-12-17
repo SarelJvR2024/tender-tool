@@ -337,6 +337,44 @@ def main():
         daily_digest.build_digest_for_person = real_build
         daily_digest.system_alerts.record = real_record
 
+    print("a tender_tasks read failure does not cost the rest of the run its digests (standing QA/robustness "
+          "review, 2026-12-17, compliance/reminders rotation, 35th lap): tender_tasks and readiness_changes were "
+          "the only two sections in main()'s live mode with no isolation at all, unlike every sibling section "
+          "around them (document_expiry_signals, tender_updates, reassessed) - a single transient failure in "
+          "either one used to raise straight out of main(), uncaught, failing the ENTIRE scheduled run for EVERY "
+          "company (no --out file even written)")
+    real_find_due_tasks = watch_deadlines.find_due_tasks
+
+    def boom_tasks(*a, **kw):
+        raise RuntimeError("simulated transient failure reading tender_tasks")
+    watch_deadlines.find_due_tasks = boom_tasks
+    try:
+        digests = run()
+        check(digests["thandi@guarding.example"]["tender_tasks"] == [],
+              "tender_tasks is isolated (empty), not a stale/partial result")
+        check(len(digests["thandi@guarding.example"]["new_tenders"]) == 1,
+              "a completely unrelated section (new_tenders, freshly scored every run, not seen-store-gated "
+              "like document_expiry/tender_tasks by this point in the test sequence) still built correctly "
+              "for the rest of the run")
+    finally:
+        watch_deadlines.find_due_tasks = real_find_due_tasks
+
+    print("a readiness_changes read failure does not cost the rest of the run its digests, same shape as above")
+    real_find_readiness_changes = daily_digest.find_readiness_changes
+
+    def boom_readiness(*a, **kw):
+        raise RuntimeError("simulated transient failure reading field_provenance")
+    daily_digest.find_readiness_changes = boom_readiness
+    try:
+        digests = run()
+        check(digests["pieter@architects.example"]["readiness_changes"] == [],
+              "readiness_changes is isolated (empty), not a stale/partial result")
+        check(len(digests["pieter@architects.example"]["new_tenders"]) == 1,
+              "a completely unrelated section (new_tenders, freshly scored every run) still built correctly "
+              "for the rest of the run")
+    finally:
+        daily_digest.find_readiness_changes = real_find_readiness_changes
+
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

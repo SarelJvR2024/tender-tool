@@ -821,8 +821,32 @@ def main():
         readiness_seen, readiness_loaded = load_readiness_seen_db(client)
         owners = {}
         document_expiry = document_expiry_signals(url, key, seen, today, args.doc_lead_days)
-        tender_tasks = watch_deadlines.find_due_tasks(url, key, seen, today, args.task_lead_days)
-        readiness_changes = find_readiness_changes(url, key, readiness_seen, today, owners)
+        # Finding (standing QA/robustness review, 2026-12-17, compliance/
+        # reminders rotation, 35th lap): tender_tasks and readiness_changes
+        # are each a single Supabase-reading call, same as every sibling
+        # section built around them (document_expiry_signals() just above,
+        # tender_updates and reassessed just below) - but these two were the
+        # only ones left with no isolation at all. A single transient
+        # Supabase/network failure inside either one used to raise straight
+        # out of main(), uncaught, failing the ENTIRE scheduled run for
+        # EVERY company - not just losing this one section's own items, but
+        # the whole per-person roster loop further down too (confirmed: no
+        # --out file is even written). Isolated the same way their own
+        # neighbours already are.
+        try:
+            tender_tasks = watch_deadlines.find_due_tasks(url, key, seen, today, args.task_lead_days)
+        except Exception as e:
+            print(f"WARNING: tender tasks could not be read ({e}) - digest goes out without them.")
+            system_alerts.record("digest", f"The daily digest could not read tender tasks: {type(e).__name__}: {e}",
+                                 "error", exc=e)
+            tender_tasks = []
+        try:
+            readiness_changes = find_readiness_changes(url, key, readiness_seen, today, owners)
+        except Exception as e:
+            print(f"WARNING: readiness changes could not be read ({e}) - digest goes out without them.")
+            system_alerts.record("digest", f"The daily digest could not read readiness changes: {type(e).__name__}: {e}",
+                                 "error", exc=e)
+            readiness_changes = []
         # Updates the tender-update watch already alerted on, not yet in a
         # digest (tender_update_notifications.digested_at, 0039). A failure
         # here must not cost anyone the rest of their digest.
