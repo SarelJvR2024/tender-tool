@@ -222,8 +222,22 @@ def normalize(row, status_hint=None):
 
 
 def fetch_releases(status="advertised", limit=None, since=None, log=print):
+    # Finding (standing QA/robustness review, discovery rotation): this
+    # used to be a single unguarded list comprehension - no per-row
+    # isolation at all, the same architecturally-missing-resilience gap
+    # Finding 549/555/559 fixed for eskom_bulletin.py/cidb_tenders.py/
+    # transnet_etenders.py's own fetch_releases(). One row failing to
+    # normalize (confirmed real: a non-dict `bidders` value) lost every
+    # OTHER already-processed row too, not just the bad one. Each row is
+    # now isolated in its own try/except, logging and continuing, matching
+    # this package's established pattern.
     rows, total = fetch_rows(status, limit=limit, since=since, log=log)
-    rels = [normalize(r, status) for r in dedupe_rows(rows)]
+    rels = []
+    for r in dedupe_rows(rows):
+        try:
+            rels.append(normalize(r, status))
+        except Exception as e:
+            log(f"  WARNING: eTenders portal {status} row {r.get('id')} failed to normalize: {e}")
     log(f"  eTenders portal ({status}): {len(rels)} tenders read (portal total {total})")
     return rels
 
