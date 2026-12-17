@@ -82,11 +82,35 @@ def test_duplicate_bidder_entries_are_not_doubled():
           deduped[0]["bidders"] == [{"biddersName": "Same Co", "amount": 10, "isDeleted": False}], deduped)
 
 
+def test_one_bad_row_does_not_lose_every_other_row():
+    print("fetch_releases(): one row with a malformed `bidders` field (a dict, not a list) "
+          "does not lose every other row - the same batch-isolation gap Finding 549/555/559 "
+          "closed for eskom_bulletin.py/cidb_tenders.py/transnet_etenders.py")
+    rows = [
+        {"id": 1, "tender_No": "A", "description": "Good tender 1", "status": "Published",
+         "closing_Date": "2026-12-31T00:00:00Z", "date_Published": "2026-11-01T00:00:00Z"},
+        {"id": 2, "tender_No": "B", "description": "Bad tender", "status": "Published",
+         "closing_Date": "2026-12-31T00:00:00Z", "date_Published": "2026-11-01T00:00:00Z",
+         "bidders": {"biddersName": "oops"}},
+        {"id": 3, "tender_No": "C", "description": "Good tender 3", "status": "Published",
+         "closing_Date": "2026-12-31T00:00:00Z", "date_Published": "2026-11-01T00:00:00Z"},
+    ]
+    orig_fetch_rows = ep.fetch_rows
+    ep.fetch_rows = lambda status="advertised", limit=None, since=None, page_size=500, log=print: (rows, len(rows))
+    try:
+        rels = ep.fetch_releases("advertised", log=lambda *a: None)
+    finally:
+        ep.fetch_rows = orig_fetch_rows
+    ids = sorted(r["source_id"] for r in rels)
+    check("both good rows survive, only the bad one is dropped", ids == ["1", "3"], ids)
+
+
 def main():
     test_multi_lot_award_keeps_every_lots_bidders()
     test_single_row_tender_unaffected()
     test_cancellation_merge_still_works()
     test_duplicate_bidder_entries_are_not_doubled()
+    test_one_bad_row_does_not_lose_every_other_row()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
