@@ -273,10 +273,42 @@ def download_tender_documents(tender, dest_dir, fetch=None, client=None, sources
     return paths, notes
 
 
+MAX_DOCUMENT_BYTES = 100 * 1024 * 1024  # 100MB - same cap and same reasoning as
+# engine/discovery/assess_tender.py's own MAX_DOCUMENT_BYTES and
+# engine/discovery/download_discovered_documents.py's own independent copy of
+# the identical guard: nothing here ever checked a size before reading a
+# whole response into memory - a real OOM risk for this worker from one
+# misconfigured/oversized buyer response, on download_tender_documents()'s
+# own public eTenders document links. Standing QA/robustness review, Finding
+# 590: that guard was built for two sibling download paths in this engine's
+# discovery side and never swept to this third one, on the general/intake
+# side.
+
+
+def _read_bounded(r, max_bytes=MAX_DOCUMENT_BYTES):
+    """Reads at most max_bytes+1 bytes from an open response, raising
+    ValueError if the real body is larger - Content-Length is checked first
+    (fails fast without reading anything) but the bounded read() is what
+    actually enforces the cap, since Content-Length can be absent or wrong.
+    Same logic as assess_tender._read_bounded() / download_discovered_documents._read_bounded()."""
+    declared = r.headers.get("Content-Length")
+    if declared:
+        try:
+            declared_n = int(declared)
+        except ValueError:
+            declared_n = None  # not parseable - the bounded read below is authoritative anyway
+        if declared_n is not None and declared_n > max_bytes:
+            raise ValueError(f"declared Content-Length {declared} exceeds the {max_bytes}-byte cap")
+    data = r.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"response exceeds the {max_bytes}-byte cap (stopped at {len(data)} bytes)")
+    return data
+
+
 def _http_get(url):
     r = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (tender-tool general engine)"})
     with urllib.request.urlopen(r, timeout=90) as resp:
-        return resp.read()
+        return _read_bounded(resp, MAX_DOCUMENT_BYTES)
 
 
 def profile_from_company(client, company_id):

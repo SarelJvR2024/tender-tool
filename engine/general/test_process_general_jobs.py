@@ -19,7 +19,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -587,6 +589,88 @@ def test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_f
           client.removed == [(pgj.TENDER_DOCS_BUCKET, ["t1/technical_xlsm.xlsm"])], client.removed)
 
 
+def test_http_get_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory():
+    print("\nFinding 590 (standing QA/robustness review, CV/intake rotation): _http_get() - used by "
+          "download_tender_documents() for every public eTenders document link on the general/intake "
+          "path - called resp.read() with no size bound at all, the exact OOM risk assess_tender.py's "
+          "own MAX_DOCUMENT_BYTES/_read_bounded() guard (and download_discovered_documents.py's own "
+          "independent copy of the identical guard) already exists to close for two sibling download "
+          "paths in this same engine - never swept to this third one. A misconfigured or oversized "
+          "buyer response (Content-Length correctly declaring an oversized body, or simply no "
+          "Content-Length header at all with a large real body) used to be read entirely into memory "
+          "before anything noticed.")
+
+    # Cap shrunk for the test only (same technique other size-guard tests in
+    # this codebase use) - a real 100MB transfer per case would make this
+    # test slow for no extra coverage; the logic being proven doesn't depend
+    # on the cap's real-world value.
+    real_cap = pgj.MAX_DOCUMENT_BYTES
+    pgj.MAX_DOCUMENT_BYTES = 1000
+
+    class DeclaredOversized(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = b"x" * (pgj.MAX_DOCUMENT_BYTES + 1)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))  # correctly declared, over the cap
+            self.end_headers()
+            self.wfile.write(body)
+
+    class NoContentLengthOversized(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = b"y" * (pgj.MAX_DOCUMENT_BYTES + 1)
+            self.send_response(200)
+            self.end_headers()  # no Content-Length at all
+            self.wfile.write(body)
+
+    class SmallRealDocument(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = b"%PDF-1.4 a real small tender document\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    try:
+        for handler, name in ((DeclaredOversized, "a correctly-declared, oversized Content-Length header"),
+                               (NoContentLengthOversized, "no Content-Length header at all, oversized body")):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                url = f"http://127.0.0.1:{srv.server_address[1]}/doc.pdf"
+                try:
+                    pgj._http_get(url)
+                    raised = False
+                except ValueError:
+                    raised = True
+                check(f"_http_get() rejects an oversized response ({name}) rather than reading it all into memory",
+                      raised)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), SmallRealDocument)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/doc.pdf"
+            data = pgj._http_get(url)
+            check("a real, ordinary small document is still read through unchanged",
+                  data == b"%PDF-1.4 a real small tender document\n", data)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    finally:
+        pgj.MAX_DOCUMENT_BYTES = real_cap
+
+
 def main():
     test_fail_stale_jobs_recovers_a_stuck_general_job()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
@@ -599,6 +683,7 @@ def main():
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
+    test_http_get_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory()
 
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
