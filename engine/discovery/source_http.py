@@ -44,6 +44,45 @@ SAST = datetime.timezone(datetime.timedelta(hours=2))
 MAX_RETRY_AFTER = 30  # seconds - a cap on a 429's own Retry-After, so one
 # slow/misconfigured source can't stall a whole scheduled run on its own say-so
 
+MAX_RESPONSE_BYTES = 100 * 1024 * 1024  # 100MB - same cap and same reasoning
+# as assess_tender.py's own MAX_DOCUMENT_BYTES and
+# download_discovered_documents.py's own independent copy of the identical
+# guard: this is the one shared GET every direct-buyer reader in this module
+# calls (the module docstring's own list, plus cidb_tenders.py,
+# dbsa_procurement.py, kouga.py, lephalale.py, randwater.py,
+# sars_procurement.py, vaal_central_water.py, watch_tender_updates.py) -
+# including lephalale.py's own direct batch-PDF downloads
+# (`sh.http_get(url, ...)`), not just small listing-page HTML - and it never
+# checked a size at all before reading a whole response into memory. A real
+# OOM risk for the whole discovery run from one misconfigured/oversized
+# buyer response, on any one of those readers' turn. Standing QA/robustness
+# review, Finding 591: the guard already built independently for the two
+# discovery-adjacent document-download paths, and swept to the general-engine
+# side (Finding 589), never reached this shared listing/document GET that
+# every direct-site reader in this module depends on.
+
+
+def _read_bounded(r, max_bytes=MAX_RESPONSE_BYTES):
+    """Reads at most max_bytes+1 bytes from an open response, raising
+    ValueError if the real body is larger - Content-Length is checked first
+    (fails fast without reading anything) but the bounded read() is what
+    actually enforces the cap, since Content-Length can be absent or wrong.
+    Same logic as assess_tender._read_bounded() /
+    download_discovered_documents._read_bounded() /
+    process_general_jobs._read_bounded()."""
+    declared = r.headers.get("Content-Length")
+    if declared:
+        try:
+            declared_n = int(declared)
+        except ValueError:
+            declared_n = None  # not parseable - the bounded read below is authoritative anyway
+        if declared_n is not None and declared_n > max_bytes:
+            raise ValueError(f"declared Content-Length {declared} exceeds the {max_bytes}-byte cap")
+    data = r.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"response exceeds the {max_bytes}-byte cap (stopped at {len(data)} bytes)")
+    return data
+
 
 def http_get(url, timeout=90, retries=3, backoff=2.0, headers=None):
     """Bytes of a GET. Retries on network errors and 5xx (government sites
@@ -51,14 +90,16 @@ def http_get(url, timeout=90, retries=3, backoff=2.0, headers=None):
     and on 429 (rate-limited, not broken - confirmed live 2026-10-20 that
     treating it identically to a permanent 4xx meant one source hitting its
     own rate limit lost that source's listings for the whole run with zero
-    retry); any other 4xx is raised at once (it won't fix itself)."""
+    retry); any other 4xx is raised at once (it won't fix itself). Raises
+    ValueError, not retried, if the body exceeds MAX_RESPONSE_BYTES - a cap
+    violation is a misconfigured/wrong response, not a transient failure."""
     h = {"User-Agent": USER_AGENT}
     h.update(headers or {})
     last = None
     for attempt in range(retries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=timeout) as r:
-                return r.read()
+                return _read_bounded(r, MAX_RESPONSE_BYTES)
         except urllib.error.HTTPError as e:
             if e.code == 429:
                 last = e
