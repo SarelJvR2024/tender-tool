@@ -382,7 +382,22 @@ def process_one(url, key, job, out_dir):
 
 
 def poll_once(url, key, out_dir):
-    fail_stale_jobs(url, key)
+    # QA pass, 2026-12-18 (worker/job-queue rotation, Finding 588): fail_stale_jobs()
+    # sat here unguarded - a failure in ITS OWN read (a transient Supabase
+    # error on the "generating" stuck-job query) raised straight out of this
+    # call, aborting this entire poll_once() BEFORE the real job-queue read
+    # just below it ever ran. Every genuinely pending narrative job was
+    # skipped for the whole invocation, because an unrelated housekeeping
+    # sweep failed. Identical shape already fixed for process_cv_jobs.py
+    # (Finding 579), process_pack_jobs.py (Finding 581), extract_cv_fields.py
+    # (Finding 582) and process_general_jobs.py (Finding 585) - never swept
+    # to this sibling bridge.
+    try:
+        fail_stale_jobs(url, key)
+    except Exception as e:
+        system_alerts.record("narrative", f"The stale-reclaim sweep failed ({type(e).__name__}: {e}) - skipped "
+                             "for this pass, but pending narrative jobs are still being processed below",
+                             "warning", exc=e)
     jobs = supabase_request_all(url, key, "narrative_documents?status=eq.requested&select=*&order=requested_at.asc")
     for job in jobs:
         # process_one()'s own claim_job() sits BEFORE its try block, and

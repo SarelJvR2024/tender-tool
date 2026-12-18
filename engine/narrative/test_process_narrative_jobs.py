@@ -521,6 +521,48 @@ def test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails():
           any(a[0][0] == "narrative" and a[0][2] == "error" and "job-flaky" in a[0][1] for a in alerts), alerts)
 
 
+def test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes():
+    print("poll_once(): a crash INSIDE fail_stale_jobs() (its own stale-reclaim read failing) "
+          "does not skip every pending narrative job")
+    # Finding 588 (2026-12-18, worker/job-queue rotation): fail_stale_jobs(url, key)
+    # sat at the top of poll_once() with no try/except of its own - unlike the
+    # per-row guards already inside fail_stale_jobs() itself (malformed
+    # started_at, a failed mark-failed write). A failure in its OWN read (a
+    # transient Supabase error on the status=eq.generating stuck-job query)
+    # raised straight out of poll_once() BEFORE the real status=eq.requested
+    # job-queue read just below it ever ran - every genuinely pending
+    # narrative job was skipped for the whole invocation, because an
+    # unrelated housekeeping sweep failed. Same shape as Finding 579
+    # (process_cv_jobs.py), Finding 581 (process_pack_jobs.py), Finding 582
+    # (extract_cv_fields.py) and Finding 585 (process_general_jobs.py) -
+    # never swept to this sibling bridge.
+    db = FakeDB({"narrative_documents": [{"id": "job-real", "status": "requested", "company_id": "c1",
+                                           "tender_id": "t1", "kind": "cover_letter"}]})
+
+    def raising_on_stale_reclaim_select(url, key, method, path, body=None):
+        if method == "GET" and "status=eq.generating" in path:
+            raise RuntimeError("simulated transient Supabase 500 on the stale-reclaim read")
+        return db(url, key, method, path, body)
+
+    original_db, original_process_one = pnj.supabase_request, pnj.process_one
+    pnj.supabase_request = raising_on_stale_reclaim_select
+    pnj.process_one = lambda url, key, job, out_dir: None  # just confirm it was reached
+    attempted = []
+    pnj.process_one = lambda url, key, job, out_dir: attempted.append(job["id"])
+    alerts = []
+    real_record = pnj.system_alerts.record
+    pnj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        n = pnj.poll_once("url", "key", "/tmp")
+    finally:
+        pnj.supabase_request, pnj.process_one = original_db, original_process_one
+        pnj.system_alerts.record = real_record
+    check("poll_once() still reached and handled the real pending job, no crash", n == 1, n)
+    check("the real job was actually attempted, not skipped", attempted == ["job-real"], attempted)
+    check("the stale-reclaim sweep's own failure is reported as its own alert, not silently lost",
+          any(a[0][0] == "narrative" and "stale-reclaim" in a[0][1] for a in alerts), alerts)
+
+
 def test_poll_once_still_propagates_setup_error():
     print("poll_once(): a genuine SetupError from process_one() still aborts the whole pass on purpose")
     # The new per-item isolation above must not swallow SetupError - that
@@ -587,6 +629,7 @@ def main():
     test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises()
     test_main_once_with_nothing_queued_prints_a_quiet_prefixed_line()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
+    test_poll_once_still_processes_real_jobs_when_fail_stale_jobs_itself_crashes()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
     print(f"\n{len(FAILS)} failure(s)")
