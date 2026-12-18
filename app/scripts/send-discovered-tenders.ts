@@ -187,6 +187,53 @@ export async function processDiscoveredTenderCompany(
   return { claimedCount: claimedRows.length, sent, skippedNoRecipients: 0, dryRunRow: null };
 }
 
+/**
+ * Runs processDiscoveredTenderCompany() for every company, isolating each
+ * company's own failure from every other (standing QA/robustness review,
+ * established "batch non-isolation" bug class - Findings 577/583 and
+ * others fixed this same shape elsewhere: a batch loop with no per-item
+ * try/catch, so one bad row/company crashes the loop and discards every
+ * other good one's already-computed result). Before this fix, main()'s own
+ * loop called processDiscoveredTenderCompany() with no try/catch - a
+ * Supabase client exception for one company (a real possibility: the
+ * underlying fetch layer can throw rather than resolve to `{error}` on a
+ * genuine network failure, same as every other `supabase-js` caller in this
+ * codebase) silently skipped every company that would have iterated after
+ * it in Map order, not just the broken one, for that entire cron run - none
+ * of those companies' real, already-ready digests were ever claimed or
+ * sent, with no sign in the logs beyond the one stack trace for the company
+ * that actually failed.
+ */
+export async function processAllDiscoveredTenderCompanies(
+  supabase: SupabaseClient,
+  byCompany: Map<string, DiscoveredOpportunityRow[]>,
+  appUrl: string,
+  opts: { dryRun: boolean; testRecipient: string | null },
+): Promise<{ dryRunRows: DryRunRow[]; companiesSent: number; skippedNoRecipients: number; totalClaimed: number; companiesClaimed: number }> {
+  const dryRunRows: DryRunRow[] = [];
+  let companiesSent = 0;
+  let skippedNoRecipients = 0;
+  let totalClaimed = 0;
+  let companiesClaimed = 0;
+
+  for (const [companyId, companyRows] of byCompany) {
+    let outcome: CompanyDigestOutcome;
+    try {
+      outcome = await processDiscoveredTenderCompany(supabase, companyId, companyRows, appUrl, opts);
+    } catch (e) {
+      console.error(`discovered-tenders digest failed for company ${companyId} - skipping, other companies still processed`, e);
+      continue;
+    }
+    totalClaimed += outcome.claimedCount;
+    if (outcome.claimedCount > 0) companiesClaimed++;
+    companiesSent += outcome.sent;
+    skippedNoRecipients += outcome.skippedNoRecipients;
+    if (outcome.dryRunRow) dryRunRows.push(outcome.dryRunRow);
+  }
+
+  return { dryRunRows, companiesSent, skippedNoRecipients, totalClaimed, companiesClaimed };
+}
+
 async function main() {
   const { dryRun, companyId: scopeCompanyId, testRecipient } = parseSenderCliArgs(process.argv.slice(2));
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -252,20 +299,12 @@ async function main() {
     byCompany.set(row.company_id, list);
   }
 
-  const dryRunRows: DryRunRow[] = [];
-  let companiesSent = 0;
-  let skippedNoRecipients = 0;
-  let totalClaimed = 0;
-  let companiesClaimed = 0;
-
-  for (const [companyId, companyRows] of byCompany) {
-    const outcome = await processDiscoveredTenderCompany(supabase, companyId, companyRows, appUrl, { dryRun, testRecipient });
-    totalClaimed += outcome.claimedCount;
-    if (outcome.claimedCount > 0) companiesClaimed++;
-    companiesSent += outcome.sent;
-    skippedNoRecipients += outcome.skippedNoRecipients;
-    if (outcome.dryRunRow) dryRunRows.push(outcome.dryRunRow);
-  }
+  const { dryRunRows, companiesSent, skippedNoRecipients, totalClaimed, companiesClaimed } = await processAllDiscoveredTenderCompanies(
+    supabase,
+    byCompany,
+    appUrl,
+    { dryRun, testRecipient },
+  );
 
   if (dryRun) {
     printDryRunTable("New Discovered Tenders Digest", dryRunRows);

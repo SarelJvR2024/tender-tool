@@ -10,7 +10,7 @@
 // docs/specs/System-Status.md's "Did NOT re-open ..." entry that pass) and
 // left for a dedicated fix rather than overridden on the spot.
 import { describe, expect, it } from "vitest";
-import { processDiscoveredTenderCompany } from "./send-discovered-tenders.ts";
+import { processAllDiscoveredTenderCompanies, processDiscoveredTenderCompany } from "./send-discovered-tenders.ts";
 import type { DiscoveredOpportunityRow } from "../lib/discoveredTendersDigest.ts";
 
 type Call = { table?: string; name?: string; kind: "rpc" | "from"; params?: Record<string, unknown> };
@@ -168,5 +168,60 @@ describe("processDiscoveredTenderCompany", () => {
     const claimedKey = claimCall!.params!.p_idempotency_key as string;
     expect(claimedKey.startsWith("test-")).toBe(true);
     expect(claimedKey).not.toBe("discovered-tender-opp-1");
+  });
+});
+
+// Finding 590 (standing QA/robustness review, notify rotation): main()'s own
+// byCompany loop called processDiscoveredTenderCompany() with no try/catch -
+// the same "batch non-isolation" shape already fixed elsewhere (Findings
+// 577/583 and others). A Supabase client exception for one company (a real
+// possibility: the underlying fetch layer can throw rather than resolve to
+// `{error}` on a genuine network failure) crashed the whole run, silently
+// skipping every company that would have iterated after the broken one in
+// Map order - none of those real, ready digests were ever claimed or sent
+// that day, with nothing in the logs but the one stack trace for the
+// company that actually failed.
+describe("processAllDiscoveredTenderCompanies (Finding 590 - per-company isolation)", () => {
+  it("still claims and sends a later company's digest when an earlier company's own call throws", async () => {
+    const byCompany = new Map<string, DiscoveredOpportunityRow[]>([
+      ["company-A-broken", [row({ company_id: "company-A-broken", id: "opp-a" })]],
+      ["company-B-fine", [row({ company_id: "company-B-fine", id: "opp-b" })]],
+    ]);
+    // One client, shared across the whole run (exactly as main() passes a
+    // single `supabase` to every company) - rpc() throws only for
+    // company-A-broken's own calls, mirroring a real per-request network
+    // failure (not a global outage), and resolves normally for company-B-fine.
+    const supabase = {
+      rpc: (name: string, params: Record<string, unknown>) => {
+        if ((params as { p_company_id?: string }).p_company_id === "company-A-broken") {
+          throw new Error("simulated network-level exception, not a {error} response");
+        }
+        if (name === "company_notification_recipients") return Promise.resolve({ data: [{ email: "bids@fine-co.co.za", daily_digest_opt_in: true }], error: null });
+        if (name === "claim_notification") return Promise.resolve({ data: true, error: null });
+        if (name === "record_notification_sent") return Promise.resolve({ data: null, error: null });
+        return Promise.resolve({ data: null, error: null });
+      },
+      from: () => ({
+        select: function () {
+          return this;
+        },
+        eq: function () {
+          return this;
+        },
+        maybeSingle: () => Promise.resolve({ data: { legal_name: "Co" }, error: null }),
+      }),
+    };
+
+    const result = await processAllDiscoveredTenderCompanies(supabase as never, byCompany, "https://app.example", {
+      dryRun: false,
+      testRecipient: null,
+    });
+
+    // The real regression: company B (iterated second, same Map insertion
+    // order main() uses) must still be claimed and sent despite company A
+    // (iterated first) throwing instead of returning a Supabase {error}.
+    expect(result.companiesSent).toBe(1);
+    expect(result.companiesClaimed).toBe(1);
+    expect(result.totalClaimed).toBe(1);
   });
 });
