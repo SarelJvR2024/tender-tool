@@ -194,14 +194,28 @@ def collect_documents(paths, work_dir):
     during the actual streamed copy (not by trusting the zip's own stated
     `file_size`, which a crafted zip can misstate) - both per-member and
     across the whole zip, so a bomb built from many small entries is caught
-    too, not just one giant one."""
+    too, not just one giant one.
+
+    Finding 587 (standing QA/robustness review): that "across the whole zip"
+    total used to be a fresh local counter re-started at 0 every time `add()`
+    recursed into a NESTED zip (ESKOM-style bundles routinely contain a zip
+    of zips), so it only ever bounded one zip's own direct members, never the
+    whole top-level submission its own docstring promises. Confirmed directly:
+    with the caps shrunk for the repro, 3 small sibling zips nested one level
+    down, each just under the per-zip total cap on its own, together wrote
+    more than the documented total guard to disk - nesting, not a single
+    giant entry, bypassed it. `total_written` is now one counter shared by
+    every zip `add()` opens anywhere in this call (including nested ones), so
+    the total really is a budget for the whole submission, whatever shape its
+    zips are nested in."""
     found = []
+    total_written = 0  # shared by every zip opened anywhere in this call, nested included - see Finding 587 above
 
     def add(path, display):
+        nonlocal total_written
         ext = os.path.splitext(path)[1].lower().lstrip(".")
         if ext == "zip":
             dest = os.path.join(work_dir, re.sub(r"[^A-Za-z0-9_.-]", "_", os.path.basename(path)) + "_unz")
-            total_written = 0
             bomb_tripped = False
             try:
                 with zipfile.ZipFile(path) as z:

@@ -483,6 +483,42 @@ def check_zip_decompression_bomb_is_capped():
               len(docs3) == 1 and docs3[0]["format"] == "txt" and not docs3[0].get("unreadable"), docs3)
 
 
+def check_nested_zip_total_guard_cannot_be_bypassed_by_nesting():
+    print("\nStanding review (Finding 587): collect_documents()'s own docstring promises its "
+          "total guard applies \"across the whole zip\" - must still hold when that zip is "
+          "built from several NESTED sibling zips (a zip of zips - ESKOM-style buyers publish "
+          "\"everything as zips\", nothing stops one zip containing others), each under the "
+          "per-member cap on its own, together well over the 1GB total guard")
+    import zipfile
+    with tempfile.TemporaryDirectory() as d:
+        inner_zips = []
+        for i in range(4):  # 4 x 280MB = 1.12GB total, each well under the 300MB per-member cap
+            inner_dir = os.path.join(d, f"inner{i}")
+            os.makedirs(inner_dir)
+            inner_zip = os.path.join(inner_dir, f"inner{i}.zip")
+            with zipfile.ZipFile(inner_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+                zi = zipfile.ZipInfo(f"part{i}.bin")
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                with z.open(zi, "w") as f:
+                    chunk = b"\x00" * (1024 * 1024)
+                    for _ in range(280):
+                        f.write(chunk)
+            inner_zips.append(inner_zip)
+        outer_zip = os.path.join(d, "outer.zip")
+        with zipfile.ZipFile(outer_zip, "w", zipfile.ZIP_DEFLATED) as z:
+            for i, p in enumerate(inner_zips):
+                z.write(p, f"inner{i}.zip")
+        extract_dir = os.path.join(d, "extract")
+        os.makedirs(extract_dir)
+        docs = req.collect_documents([outer_zip], extract_dir)
+        written = sum(os.path.getsize(os.path.join(r, f))
+                      for r, _, fs in os.walk(extract_dir) for f in fs)
+        check("the total guard stops extraction before the full 1.12GB lands on disk, however the zips are nested",
+              written < 1024 * 1024 * 1024, written)
+        check("at least one of the nested zips is flagged unreadable once the shared total guard trips",
+              any(x.get("format") == "zip" and x.get("unreadable") for x in docs), docs)
+
+
 def check_docx_zip_bomb_guard_caps_python_docx_parse():
     print("\nStanding review (2026-11-09): docx_text() opens a .docx (itself a zip "
           "container) directly via python-docx, a SEPARATE path from collect_documents()'s "
@@ -590,6 +626,7 @@ def main():
     check_combined_bulletin_detection()
     check_person_registration_detection()
     check_zip_decompression_bomb_is_capped()
+    check_nested_zip_total_guard_cannot_be_bypassed_by_nesting()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
 
