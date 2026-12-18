@@ -24,10 +24,24 @@
 // this file specifically on 2026-11-06 (see docs/specs/System-Status.md's
 // "Did NOT re-open ..." entry that pass) and left for a dedicated fix
 // rather than overridden on the spot.
-import { describe, expect, it, vi } from "vitest";
-import { processComplianceDigestForCompany, allCompanies } from "./send-compliance-digest.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { processComplianceDigestForCompany, allCompanies, processAllComplianceDigestCompanies } from "./send-compliance-digest.ts";
 import type { ComplianceDigestCandidate } from "../lib/complianceDigestCandidates.ts";
 import { POSTGREST_PAGE_SIZE } from "../lib/supabasePaging.ts";
+
+// Frozen instant for the per-company isolation test below, which needs
+// complianceDigestCandidatesForCompany()'s own real daysUntil() to compute a
+// real matching threshold - same technique lib/complianceDigestCandidates.spec.ts
+// already established (its own header comment explains why: UTC-today and
+// SAST-today can disagree by a day during the 00:00-02:00 SAST window on an
+// unfrozen clock).
+const FROZEN_NOW = new Date("2026-06-15T10:00:00.000Z");
+
+function daysFromNow(days: number): string {
+  const d = new Date(FROZEN_NOW);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
 
 type RpcCall = { name: string; params: Record<string, unknown> };
 
@@ -208,5 +222,81 @@ describe("processComplianceDigestForCompany", () => {
     const claimedKey = claimCall!.params.p_idempotency_key as string;
     expect(claimedKey.startsWith("test-")).toBe(true);
     expect(claimedKey).not.toBe("compliance-digest-company-1-sars_tax_pin-30");
+  });
+});
+
+// Finding 592 (standing QA/robustness review, compliance/reminders
+// rotation): main()'s own per-company loop called
+// complianceDigestCandidatesForCompany() + processComplianceDigestForCompany()
+// with no try/catch - the same "batch non-isolation" shape already fixed
+// elsewhere this session (Findings 521/577/581-586/588, and Finding 590 on
+// the TypeScript/notify side in send-discovered-tenders.ts, which flagged
+// this exact file as one of 5 unverified-but-suspected siblings). A
+// Supabase client exception for one company (a real possibility: the
+// underlying fetch layer can throw rather than resolve to a wrapped
+// `{data, error}` response on a genuine network failure) crashed the whole
+// run, silently skipping every company that would have iterated after the
+// broken one - none of those companies' real, bid-protecting SARS Tax
+// PIN/COID/B-BBEE/CIDB/ECSA/SACPCMP compliance-expiry items were ever
+// claimed or sent that day.
+describe("processAllComplianceDigestCompanies (Finding 592 - per-company isolation)", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(FROZEN_NOW);
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("still claims and sends a later company's digest when an earlier company's own call throws", async () => {
+    const companies = [
+      { id: "company-A-broken", legal_name: "Broken Co" },
+      { id: "company-B-fine", legal_name: "Fine Co" },
+    ];
+
+    // One client, shared across the whole run (exactly as main() passes a
+    // single `supabase` to every company) - rpc() throws only for
+    // company-A-broken's own recipients lookup, mirroring a real
+    // per-request network failure (not a global outage), and resolves
+    // normally for company-B-fine. .from() always returns one real
+    // candidate (a SARS PIN expiring in 30 days) - same chain shape
+    // lib/complianceDigestCandidates.spec.ts's own stubSupabase uses.
+    const rpc = (name: string, params: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") {
+        if ((params as { p_company_id?: string }).p_company_id === "company-A-broken") {
+          throw new Error("simulated network-level exception, not a {error} response");
+        }
+        return Promise.resolve({ data: [{ email: "bids@fine-co.co.za", daily_digest_opt_in: true }], error: null });
+      }
+      if (name === "claim_notification") return Promise.resolve({ data: true, error: null });
+      if (name === "record_notification_sent") return Promise.resolve({ data: null, error: null });
+      return Promise.resolve({ data: null, error: null });
+    };
+    const from = (table: string) => {
+      const self: Record<string, unknown> = {
+        select: () => self,
+        eq: () => self,
+        not: () => self,
+        maybeSingle: async () => ({
+          data: table === "companies" ? { legal_name: "X", sars_tcs_pin_expiry: daysFromNow(30), coid_letter_of_good_standing_expiry: null } : null,
+          error: null,
+        }),
+        then: (resolve: (v: { data: unknown; error: unknown }) => void) => resolve({ data: [], error: null }),
+      };
+      return self;
+    };
+    const supabase = { rpc, from } as unknown as Parameters<typeof processAllComplianceDigestCompanies>[0];
+
+    const result = await processAllComplianceDigestCompanies(supabase, companies, "https://app.example", {
+      dryRun: false,
+      testRecipient: null,
+    });
+
+    // The real regression: company B (iterated second, same array order
+    // main() uses) must still be claimed and sent despite company A
+    // (iterated first) throwing instead of returning a Supabase {error}.
+    expect(result.companiesSent).toBe(1);
+    expect(result.itemsClaimed).toBe(1);
+    expect(result.skippedNoRecipients).toBe(0);
   });
 });

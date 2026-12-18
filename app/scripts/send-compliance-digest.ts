@@ -198,6 +198,56 @@ export async function allCompanies(supabase: SupabaseClient, scopeCompanyId: str
   );
 }
 
+/**
+ * Runs complianceDigestCandidatesForCompany() + processComplianceDigestForCompany()
+ * for every company, isolating each company's own failure from every other
+ * (standing QA/robustness review - established "batch non-isolation" bug
+ * class, Findings 521/577/581-586/588/590: a batch loop with no per-item
+ * try/catch, so one bad row/company crashes the loop and discards every
+ * other good one's already-computed result. Finding 590 fixed this exact
+ * shape in send-discovered-tenders.ts and flagged this file as one of 5
+ * unverified-but-suspected siblings; confirmed real here by direct repro).
+ * Before this fix, main()'s own loop called both functions with no
+ * try/catch - a Supabase client exception for one company (a real
+ * possibility: the underlying fetch layer can throw rather than resolve to
+ * `{error}` on a genuine network failure, same as every other `supabase-js`
+ * caller in this codebase) silently skipped every company that would have
+ * iterated after it, not just the broken one, for that entire cron run -
+ * none of those companies' real, bid-protecting compliance-expiry items
+ * (SARS Tax PIN, COID, B-BBEE, CIDB, ECSA/SACPCMP/SACNASP/SAGC) were ever
+ * claimed or sent, with no sign in the logs beyond the one stack trace for
+ * the company that actually failed.
+ */
+export async function processAllComplianceDigestCompanies(
+  supabase: SupabaseClient,
+  companies: { id: string; legal_name: string | null }[],
+  appUrl: string,
+  opts: { dryRun: boolean; testRecipient: string | null },
+): Promise<{ dryRunRows: DryRunRow[]; companiesSent: number; skippedNoRecipients: number; itemsClaimed: number }> {
+  const dryRunRows: DryRunRow[] = [];
+  let companiesSent = 0;
+  let skippedNoRecipients = 0;
+  let itemsClaimed = 0;
+
+  for (const company of companies) {
+    try {
+      const candidates = await complianceDigestCandidatesForCompany(supabase, company.id);
+      if (candidates.length === 0) continue;
+
+      const outcome = await processComplianceDigestForCompany(supabase, company, candidates, appUrl, opts);
+      itemsClaimed += outcome.claimedCount;
+      companiesSent += outcome.sent;
+      skippedNoRecipients += outcome.skippedNoRecipients;
+      if (outcome.dryRunRow) dryRunRows.push(outcome.dryRunRow);
+    } catch (e) {
+      console.error(`compliance digest failed for company ${company.id} - skipping, other companies still processed`, e);
+      continue;
+    }
+  }
+
+  return { dryRunRows, companiesSent, skippedNoRecipients, itemsClaimed };
+}
+
 async function main() {
   const { dryRun, companyId: scopeCompanyId, testRecipient } = parseSenderCliArgs(process.argv.slice(2));
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
@@ -220,27 +270,12 @@ async function main() {
     return;
   }
 
-  const dryRunRows: DryRunRow[] = [];
-  let companiesSent = 0;
-  let skippedNoRecipients = 0;
-  let itemsClaimed = 0;
-
-  for (const company of companies ?? []) {
-    const candidates = await complianceDigestCandidatesForCompany(supabase, company.id as string);
-    if (candidates.length === 0) continue;
-
-    const outcome = await processComplianceDigestForCompany(
-      supabase,
-      { id: company.id as string, legal_name: (company.legal_name as string) ?? null },
-      candidates,
-      appUrl,
-      { dryRun, testRecipient },
-    );
-    itemsClaimed += outcome.claimedCount;
-    companiesSent += outcome.sent;
-    skippedNoRecipients += outcome.skippedNoRecipients;
-    if (outcome.dryRunRow) dryRunRows.push(outcome.dryRunRow);
-  }
+  const { dryRunRows, companiesSent, skippedNoRecipients, itemsClaimed } = await processAllComplianceDigestCompanies(
+    supabase,
+    (companies ?? []).map((c) => ({ id: c.id as string, legal_name: (c.legal_name as string) ?? null })),
+    appUrl,
+    { dryRun, testRecipient },
+  );
 
   if (dryRun) {
     printDryRunTable("Comprehensive Compliance Expiry Digest", dryRunRows);
