@@ -757,6 +757,41 @@ def test_ocr(docx_path, tmp):
     check(r["method"] == f"OCR ({r['ocr']['engine']}) - image upload" and "20169999" in r["text"], "image upload read by OCR")
 
 
+def test_txt_branch_size_cap_and_missing_file_dont_leak_a_raw_exception(tmp):
+    """Finding 596 (standing QA/robustness review): read_cv_text()'s "txt"
+    branch was the one format with no size cap and no try/except, unlike
+    every sibling (pdf/docx/doc each already degrade to a clean
+    ExtractionFailed). A CV uploaded through the People page's own Server
+    Action is capped at ~4.5MB by Vercel, but one handed off from the bulk
+    onboarding document scan (confirmCvHandoff()) was already sized by the
+    onboarding-documents bucket's own uncapped browser-direct-to-Storage
+    upload, so this branch could be reached with an arbitrarily large .txt
+    file via that path - same gap independently found in
+    engine/onboarding/classify_documents.py's read_document_text()
+    (same Finding)."""
+    print("8. txt branch: oversized file refused cleanly, missing file doesn't leak a raw OSError")
+    big = os.path.join(tmp, "huge_cv.txt")
+    with open(big, "w") as f:
+        f.write("A" * (2 * 1024 * 1024))
+    old_cap = x._TEXT_FILE_MAX_BYTES
+    x._TEXT_FILE_MAX_BYTES = 1024 * 1024  # patched small for a fast test
+    try:
+        expect_fail(lambda: x.read_cv_text(big, tmp), "too large", "an oversized (but otherwise ordinary) txt CV")
+    finally:
+        x._TEXT_FILE_MAX_BYTES = old_cap
+
+    missing = os.path.join(tmp, "vanished_cv.txt")  # never created
+    expect_fail(lambda: x.read_cv_text(missing, tmp), "could not be opened",
+                "a txt CV whose underlying file can't be opened")
+
+    ok = os.path.join(tmp, "ordinary_cv.txt")
+    body = "CURRICULUM VITAE. Name: Test Person. " + ("Experienced civil engineer with real project history. " * 10)
+    with open(ok, "w") as f:
+        f.write(body)
+    r = x.read_cv_text(ok, tmp)
+    check(r["text"] == body, "an ordinary small txt CV still reads normally, unaffected by the guard")
+
+
 def test_sa_id_redaction_line_break():
     """Finding (2026-10-21): the separator between an ID's 6/4/3 digit groups
     only matched a literal space or hyphen - but test_text_extraction()'s own
@@ -852,6 +887,7 @@ def main():
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
         test_safe_update_alert_carries_company_id()
         test_ocr(docx_path, tmp)
+        test_txt_branch_size_cap_and_missing_file_dont_leak_a_raw_exception(tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
         test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()

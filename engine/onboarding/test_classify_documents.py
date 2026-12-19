@@ -124,6 +124,34 @@ def test_text_extraction(tmp):
                     "could not be read", "a .doc whose LibreOffice conversion produced a broken file")
     finally:
         cd.convert_with_soffice = real_convert
+
+    # Finding 596 (standing QA/robustness review): the "txt" branch above had
+    # no size cap and no try/except, unlike every sibling branch tested
+    # above - the onboarding-documents bucket's own browser-direct-to-Storage
+    # upload has no server-enforced size/extension check at all (confirmed:
+    # app/lib/onboardingScan.ts's ACCEPTED_EXTENSIONS/MAX_ONBOARDING_FILE_BYTES
+    # are client-side only), so this branch is reachable with an arbitrarily
+    # large .txt file, and a missing/unopenable one used to leak a raw
+    # OSError straight out of read_document_text() instead of the clean
+    # ClassificationFailed every other branch already gives.
+    big = os.path.join(tmp, "huge_cidb_cert.txt")
+    with open(big, "w") as f:
+        f.write("A" * (2 * 1024 * 1024))
+    old_cap = cd._TEXT_FILE_MAX_BYTES
+    cd._TEXT_FILE_MAX_BYTES = 1024 * 1024  # patched small for a fast test
+    try:
+        expect_fail(lambda: cd.read_document_text(big, tmp), "too large", "an oversized (but otherwise ordinary) txt document")
+    finally:
+        cd._TEXT_FILE_MAX_BYTES = old_cap
+    missing = os.path.join(tmp, "vanished.txt")  # never created
+    expect_fail(lambda: cd.read_document_text(missing, tmp), "could not be opened",
+                "a txt document whose underlying file can't be opened")
+    ok = os.path.join(tmp, "ordinary_notice.txt")
+    body = "CIDB GRADE CERTIFICATE. " + ("Contractor registration details here. " * 10)
+    with open(ok, "w") as f:
+        f.write(body)
+    r_ok = cd.read_document_text(ok, tmp)
+    check(r_ok["text"] == body, "an ordinary small txt document still reads normally, unaffected by the guard")
     return docx_path
 
 
