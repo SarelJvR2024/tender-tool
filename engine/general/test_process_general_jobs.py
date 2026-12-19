@@ -359,6 +359,105 @@ def test_gather_pack_inputs_signatory_fallback():
           "does not crash", signatory4 is None, signatory4)
 
 
+class RaisesOnSecondDownload(FakeClient):
+    """Models a transient Supabase Storage failure (a network blip, a 500) on
+    the SECOND download in gather_pack_inputs()'s own evidence/CV loops; the
+    first succeeds normally. Same shape as RaisingOnFirstUpdate/
+    RaisingOnSecondUpdate above."""
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.downloads = 0
+
+    def download(self, bucket, path, dest):
+        self.downloads += 1
+        if self.downloads == 2:
+            raise RuntimeError("simulated transient Supabase Storage failure")
+        return dest
+
+
+def test_gather_pack_inputs_isolates_a_bad_experience_document_download():
+    print("gather_pack_inputs(): one experience item's own download failure must not crash the whole pack build")
+    # Finding, this QA pass: the evidence loop below called client.download()
+    # with no per-item guard - unlike download_tender_documents()'s own
+    # explicit "a document that fails is noted, not fatal - one bad link
+    # must not hide the rest" rule a few hundred lines up in this same file.
+    # A single transient Storage failure on one Experience Library item's
+    # document crashed gather_pack_inputs() entirely, discarding every
+    # OTHER already-gathered evidence item, CV, vault file and signatory -
+    # failing the whole pack-generation job for a problem that should have
+    # cost this one tender nothing but a single "missing" line.
+    job = {"company_id": "co-a", "tender_id": "t-a"}
+    tender = {"id": "t-a"}
+    manifest = {"experience_evidence": {"rules": [{"accepted_evidence": ["performance_report"], "projects_required": 2}]},
+                "roles": []}
+    company = {"id": "co-a", "legal_name": "Mzansi Roads & Civils (Pty) Ltd"}
+    rows = [
+        company,
+        {"id": "exp-1", "company_id": "co-a", "project_name": "Road A Resurfacing", "document_type": "performance_report",
+         "tagged_at": "2026-01-01T00:00:00Z", "storage_path": "co-a/experience/exp-1.pdf", "completion_date": "2024-01-01"},
+        {"id": "exp-2", "company_id": "co-a", "project_name": "Road B Resurfacing", "document_type": "performance_report",
+         "tagged_at": "2026-01-01T00:00:00Z", "storage_path": "co-a/experience/exp-2.pdf", "completion_date": "2024-01-01"},
+    ]
+    client = RaisesOnSecondDownload(rows)
+    alerts = []
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        _, _, _, _, evidence, _ = pgj.gather_pack_inputs(client, job, tender, manifest, "/tmp")
+    finally:
+        pgj.system_alerts.record = real_record
+
+    check("both experience items are returned, not just the one before the failing download",
+          len(evidence) == 2, evidence)
+    if len(evidence) == 2:
+        check("the first item's own successful download is still included, not discarded by the second item's crash",
+              evidence[0]["title"].startswith("Road A") and evidence[0]["path"] == os.path.join("/tmp", "files", "experience", "exp-1.pdf"),
+              evidence)
+        check("the second item (whose download failed) is flagged missing, not silently dropped or crashing the whole call",
+              evidence[1]["title"].startswith("Road B") and evidence[1]["path"] is None and "missing_reason" in evidence[1],
+              evidence)
+    check("a warning alert was recorded for the failed download, naming the experience item",
+          any("exp-2" in str(a) for a, kw in alerts), alerts)
+
+
+def test_gather_pack_inputs_isolates_a_bad_cv_gather():
+    print("gather_pack_inputs(): one person's own CV gather failure must not crash the whole pack build")
+    job = {"company_id": "co-a", "tender_id": "t-a"}
+    tender = {"id": "t-a"}
+    manifest = {"experience_evidence": {}, "roles": [{"role_code": "key.engineer"}]}
+    company = {"id": "co-a", "legal_name": "Mzansi Roads & Civils (Pty) Ltd"}
+    rows = [
+        company,
+        {"company_id": "co-a", "role_code": "key.engineer", "person_id": "p-1"},
+        {"company_id": "co-a", "role_code": "key.engineer", "person_id": "p-2"},
+        {"id": "p-1", "company_id": "co-a", "name": "Alice Ndlovu"},
+        {"id": "p-2", "company_id": "co-a", "name": "Bongani Zulu"},
+        {"person_id": "p-1", "company_id": "co-a", "status": "ready", "storage_path_pdf": "co-a/cvs/p-1.pdf",
+         "requested_at": "2026-01-01T00:00:00Z"},
+        {"person_id": "p-2", "company_id": "co-a", "status": "ready", "storage_path_pdf": "co-a/cvs/p-2.pdf",
+         "requested_at": "2026-01-01T00:00:00Z"},
+    ]
+    client = RaisesOnSecondDownload(rows)
+    alerts = []
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        _, _, _, _, _, cvs = pgj.gather_pack_inputs(client, job, tender, manifest, "/tmp")
+    finally:
+        pgj.system_alerts.record = real_record
+
+    check("both role-tagged people are represented in cvs, not just the one before the failing download",
+          len(cvs) == 2, cvs)
+    if len(cvs) == 2:
+        check("Alice's own successful CV gather is still included, not discarded by Bongani's crash",
+              cvs[0]["title"] == "CV - Alice Ndlovu (engineer)" and
+              cvs[0]["path"] == os.path.join("/tmp", "files", "cvs", "p-1.pdf"), cvs)
+        check("Bongani's CV (whose download failed) is flagged missing, not silently dropped or crashing the whole call",
+              cvs[1]["path"] is None and "missing_reason" in cvs[1], cvs)
+    check("a warning alert was recorded naming the person whose CV gather failed",
+          any("p-2" in str(a) for a, kw in alerts), alerts)
+
+
 def test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails():
     print("poll_once(): a crash on one job's own claim does not skip every OTHER pending job")
     # Finding (2026-11-04): process_job()'s own claim (client.update(...))
@@ -596,6 +695,8 @@ def main():
     test_within_malformed_completion_date_alert_carries_company_id()
     test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id()
     test_gather_pack_inputs_signatory_fallback()
+    test_gather_pack_inputs_isolates_a_bad_experience_document_download()
+    test_gather_pack_inputs_isolates_a_bad_cv_gather()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()

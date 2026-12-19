@@ -764,36 +764,57 @@ def gather_pack_inputs(client, job, tender, manifest, work, prefer_manifest_rule
                  if i.get("tagged_at") and i.get("document_type") in accepted and _within(i, rule, tender.get("closing_date"))]
         for i in items[:max(int(rule.get("projects_required") or 5), 1) + 2]:
             title = f"{i['project_name']} ({i['document_type'].replace('_', ' ')})"
-            if i.get("storage_path"):
-                own_path(i["storage_path"], job["company_id"], "Experience document")
-                evidence.append({"title": title, "path": client.download(EXPERIENCE_BUCKET, i["storage_path"],
-                                                                        os.path.join(files_dir, "experience", os.path.basename(i["storage_path"])))})
-            else:
+            if not i.get("storage_path"):
                 evidence.append({"title": title, "path": None, "missing_reason": "captured without a document - upload it in the Experience Library"})
+                continue
+            try:
+                own_path(i["storage_path"], job["company_id"], "Experience document")
+                path = client.download(EXPERIENCE_BUCKET, i["storage_path"],
+                                       os.path.join(files_dir, "experience", os.path.basename(i["storage_path"])))
+                evidence.append({"title": title, "path": path})
+            except Exception as e:
+                # One item's own download failing (a transient Storage blip,
+                # same risk download_tender_documents() above already treats
+                # as "noted, not fatal") must not crash the whole pack build
+                # and discard every OTHER already-gathered item.
+                system_alerts.record("general", f"Experience document for item {i.get('id')} could not be downloaded "
+                                     f"({type(e).__name__}) - left out of this pack; the rest of the pack still built.",
+                                     "warning", exc=e, context={"experience_item_id": i.get("id"), "company_id": job["company_id"]})
+                evidence.append({"title": title, "path": None, "missing_reason": "could not download this document - try again later"})
 
     # CVs of people tagged for the roles the tender names
     cvs = []
     for role in manifest.get("roles", []):
         for tag in client.select("person_role_eligibility", {"company_id": job["company_id"], "role_code": role["role_code"]}):
-            # Scoped to this company: a person's CVs are only the ones this
-            # company attached (another company could name the same people.id).
-            person = (client.select("people", {"id": tag["person_id"], "company_id": job["company_id"]}) or [None])[0]
-            if person is None:
-                continue
-            gen = [g for g in client.select("generated_cvs", {"person_id": tag["person_id"], "company_id": job["company_id"],
-                                                              "status": "ready"}, order="requested_at.desc")
-                   if g.get("storage_path_pdf")]
-            up = client.select("cv_uploads", {"person_id": tag["person_id"], "company_id": job["company_id"]},
-                               order="created_at.desc")
-            title = f"CV - {person.get('name', 'unknown')} ({role['role_code'].split('.', 1)[-1].replace('_', ' ')})"
-            if any(c["title"] == title for c in cvs):
-                continue
-            src = (CV_BUCKET, gen[0]["storage_path_pdf"]) if gen else ((CV_BUCKET, up[0]["storage_path"]) if up else None)
-            if src:
-                own_path(src[1], job["company_id"], f"CV for {person.get('name')}")
-                cvs.append({"title": title, "path": client.download(src[0], src[1], os.path.join(files_dir, "cvs", os.path.basename(src[1])))})
-            else:
-                cvs.append({"title": title, "path": None, "missing_reason": "no CV uploaded or generated for this person"})
+            try:
+                # Scoped to this company: a person's CVs are only the ones this
+                # company attached (another company could name the same people.id).
+                person = (client.select("people", {"id": tag["person_id"], "company_id": job["company_id"]}) or [None])[0]
+                if person is None:
+                    continue
+                gen = [g for g in client.select("generated_cvs", {"person_id": tag["person_id"], "company_id": job["company_id"],
+                                                                  "status": "ready"}, order="requested_at.desc")
+                       if g.get("storage_path_pdf")]
+                up = client.select("cv_uploads", {"person_id": tag["person_id"], "company_id": job["company_id"]},
+                                   order="created_at.desc")
+                title = f"CV - {person.get('name', 'unknown')} ({role['role_code'].split('.', 1)[-1].replace('_', ' ')})"
+                if any(c["title"] == title for c in cvs):
+                    continue
+                src = (CV_BUCKET, gen[0]["storage_path_pdf"]) if gen else ((CV_BUCKET, up[0]["storage_path"]) if up else None)
+                if src:
+                    own_path(src[1], job["company_id"], f"CV for {person.get('name')}")
+                    cvs.append({"title": title, "path": client.download(src[0], src[1], os.path.join(files_dir, "cvs", os.path.basename(src[1])))})
+                else:
+                    cvs.append({"title": title, "path": None, "missing_reason": "no CV uploaded or generated for this person"})
+            except Exception as e:
+                # Same isolation as the experience loop above: one person's
+                # own CV gather failing must not crash the whole pack build
+                # and discard every OTHER already-gathered person's CV.
+                system_alerts.record("general", f"Could not gather the CV for person {tag.get('person_id')} "
+                                     f"({type(e).__name__}) - left out of this pack; the rest of the pack still built.",
+                                     "warning", exc=e, context={"person_id": tag.get("person_id"), "company_id": job["company_id"]})
+                cvs.append({"title": f"CV for person {tag.get('person_id')}", "path": None,
+                           "missing_reason": "could not gather this CV - try again later"})
     return company, answers, files, signatory, evidence, cvs
 
 
