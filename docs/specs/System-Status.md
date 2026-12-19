@@ -38163,3 +38163,26 @@ tender with an already-known one crashed with PostgREST's `PGRST102 "All object 
 - hit live on chunk 7 of the re-run. Fixed by always setting `first_seen_at`, with a regression
 test. Backfill relaunched after each fix; see git log / PR #98 / #99 for the full detail rather
 than duplicating it here.
+
+---
+
+### QA finding, item 222: general-pack `gather_pack_inputs()` had no per-item isolation around its experience-evidence/CV download loops (2026-12-19)
+
+**Non-SANRAL pack rotation, 36th lap this window.** `engine/general/process_general_jobs.py`'s
+`gather_pack_inputs()` built its `evidence` and `cvs` lists (later iterated by
+`build_general_pack.py`) via two loops, each calling `client.download()`/`client.select()` per
+item with no `try/except` - unlike this same file's own `download_tender_documents()`, which
+states the opposite rule explicitly ("a document that fails is noted, not fatal - one bad link
+must not hide the rest"). A single item's transient Storage failure (a real, reachable `_req()`
+`RuntimeError` on any HTTP error) crashed the whole function, discarding every OTHER
+already-gathered evidence item, CV, vault file and signatory too, and failing the entire
+pack-generation job for that tender/company - a retry-from-scratch for a problem that should have
+cost one "missing" line on the pack.
+
+**Fixed, Finding 599 (see `QA-Edge-Case-Findings.md` for the full writeup, repro and fix detail).**
+Same bug-class family as this window's other batch-non-isolation fixes (`tender_enrichment.py`/
+521, `etenders_portal.py`/583, `send-discovered-tenders.ts`/590, `send-compliance-digest.ts`/592,
+`send-deadline-reminders.ts`/597, `company_profiles.py`/598) - found by re-applying 598's own
+"once-up-front candidate-list builder" angle to this area's equivalent helper. RED/GREEN verified
+with two new tests in `test_process_general_jobs.py`; 3 sibling suites re-run clean. Own PR, not
+yet merged - awaiting Sarel's explicit "merge #N".
