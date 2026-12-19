@@ -197,6 +197,18 @@ def assess_text_quality(text, pages=None):
             "Upload documents one at a time if this is really several things in one file.")
 
 
+_TEXT_FILE_MAX_BYTES = 100 * 1024 * 1024  # 100MB - same cap as Findings 589/591/593
+# (process_general_jobs.py/source_http.py/requirements.py). The onboarding-
+# documents bucket's own upload path is explicitly designed to bypass
+# Vercel's 4.5MB Server Action body cap (same browser-direct-to-Storage
+# pattern as the tender-documents bucket) - app/lib/onboardingScan.ts's own
+# ACCEPTED_EXTENSIONS/MAX_ONBOARDING_FILE_BYTES are enforced client-side
+# only (confirmed: no extension/size check in 0063_onboarding_document_scan.
+# sql's storage.objects policy, which only checks the tenant path prefix),
+# so a .txt onboarding upload reaches this function with no size ceiling at
+# all. Standing QA/robustness review, Finding 596.
+
+
 def read_document_text(path, work_dir):
     """Returns {"text", "method", "pages", "empty_pages", "verify_text", "native_text", "ocr"}.
     Raises ClassificationFailed with a user-facing reason. Deliberately a
@@ -289,8 +301,16 @@ def read_document_text(path, work_dir):
                                        "Save it as .docx or PDF and upload that instead.")
         method = "LibreOffice .doc->.docx, python-docx"
     elif ext == "txt":
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text, method = f.read(), "plain text"
+        try:
+            size = os.path.getsize(path)
+            if size > _TEXT_FILE_MAX_BYTES:
+                raise ClassificationFailed(
+                    f"This file is too large to read as plain text ({size:,} bytes, over the "
+                    f"{_TEXT_FILE_MAX_BYTES // (1024 * 1024)}MB cap) - file it manually or re-upload it as a PDF.")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text, method = f.read(), "plain text"
+        except OSError as e:
+            raise ClassificationFailed(f"This file could not be opened ({e}). Upload it again, or file it manually.")
     else:
         raise ClassificationFailed(f"'.{ext}' files can't be read for AI classification. Upload PDF, Word or an image, "
                                    "or file it manually.")

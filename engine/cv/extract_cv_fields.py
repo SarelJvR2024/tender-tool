@@ -205,6 +205,18 @@ class TransientError(Exception):
 # 2-3. Text extraction and quality gates
 # ============================================================================
 
+_TEXT_FILE_MAX_BYTES = 100 * 1024 * 1024  # 100MB - same cap as Findings 589/591/593
+# (process_general_jobs.py/source_http.py/requirements.py) and the sibling fix
+# in engine/onboarding/classify_documents.py's read_document_text() (Finding
+# 596). A CV uploaded through the People page's own Server Action is capped at
+# ~4.5MB by Vercel's serverActions.bodySizeLimit, but a CV handed off from the
+# bulk onboarding scan (confirmCvHandoff() in app/app/company/document-scan/
+# actions.ts) was already sized by the onboarding-documents bucket's own
+# browser-direct-to-Storage upload, which has no server-enforced cap at all -
+# so this branch can be reached with an arbitrarily large .txt file via that
+# path, same as classify_documents.py's own now-fixed branch.
+
+
 def read_cv_text(path, work_dir):
     """Returns {"text", "method", "pages", "empty_pages"}; raises
     ExtractionFailed with a user-facing reason when the file has no usable
@@ -303,8 +315,16 @@ def read_cv_text(path, work_dir):
                                    "Save it as .docx or PDF and upload that instead.")
         method = "LibreOffice .doc->.docx, python-docx"
     elif ext == "txt":
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text, method = f.read(), "plain text"
+        try:
+            size = os.path.getsize(path)
+            if size > _TEXT_FILE_MAX_BYTES:
+                raise ExtractionFailed(
+                    f"This file is too large to read as plain text ({size:,} bytes, over the "
+                    f"{_TEXT_FILE_MAX_BYTES // (1024 * 1024)}MB cap). Upload the CV as PDF or Word (.docx/.doc) instead.")
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text, method = f.read(), "plain text"
+        except OSError as e:
+            raise ExtractionFailed(f"This file could not be opened ({e}). Upload the CV again.")
     else:
         raise ExtractionFailed(f"'.{ext}' files can't be read for AI extraction. Upload the CV as PDF or Word (.docx/.doc).")
 
