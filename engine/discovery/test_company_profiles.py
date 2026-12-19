@@ -251,6 +251,49 @@ def test_select_with_tie_breaker_none_and_no_caller_order_sends_no_order_at_all(
     check(out == rows, f"tie_breaker=None with no caller order sends no order= param and the real read succeeds, got {out}")
 
 
+class PerCompanyFailingClient:
+    """A `companies`/`experience_items`/`company_offices` stand-in where one
+    named company's own `experience_items` read raises, the same way a real
+    transient PostgREST/network error would for that one company only -
+    every other company's own rows read fine."""
+
+    def __init__(self, companies, failing_company_id):
+        self.companies = companies
+        self.failing_company_id = failing_company_id
+
+    def select(self, table, filters=None, order=None, tie_breaker="id"):
+        if table == "companies":
+            return self.companies
+        if table == "experience_items" and filters and filters.get("company_id") == self.failing_company_id:
+            raise ConnectionError(f"transient DB blip for {self.failing_company_id}")
+        return []
+
+
+def test_all_company_profiles_isolates_one_companys_own_fetch_failure():
+    """Before this fix: profile_from_company_rows() ran straight inside
+    all_company_profiles()'s per-company loop with no guard, so one
+    company's own transient DB read failure (reproduced here, not just
+    theorised) raised uncaught and crashed this ENTIRE call - every other
+    company's own profile lost too, not just the failing one's - taking
+    down the whole national Discovery watch run (watch_new_tenders.py calls
+    this once, up front, before scoring any company against any release) for
+    every company that cycle."""
+    print("company_profiles.all_company_profiles(): one company's own fetch failure doesn't take down every other company's")
+    companies = [
+        {"id": "c1", "legal_name": "Alpha Co", "bee_level": 1},
+        {"id": "c2", "legal_name": "Bad Co", "bee_level": 2},
+        {"id": "c3", "legal_name": "Zeta Co", "bee_level": 3},
+    ]
+    client = PerCompanyFailingClient(companies, failing_company_id="c2")
+    logs = []
+    out = cp.all_company_profiles(client, log=logs.append)
+    names = sorted(o["legal_name"] for o in out)
+    check(names == ["Alpha Co", "Zeta Co"],
+          f"both OTHER companies' profiles should still be returned, got {names}")
+    check(len(logs) == 1 and "Bad Co" in logs[0],
+          f"the failing company's own name should be logged once as a warning, got {logs}")
+
+
 def main():
     test_select_pages_past_the_1000_row_server_cap()
     test_select_paging_is_stable_even_when_the_callers_own_order_column_has_ties()
@@ -259,6 +302,7 @@ def main():
     test_select_with_tie_breaker_none_sends_no_forced_tie_breaker_at_all()
     test_select_with_a_custom_tie_breaker_column()
     test_select_with_tie_breaker_none_and_no_caller_order_sends_no_order_at_all()
+    test_all_company_profiles_isolates_one_companys_own_fetch_failure()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
