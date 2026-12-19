@@ -298,7 +298,27 @@ def _safe_update(write, upload, what):
 
 
 def poll_once(url, key, quiet_when_empty=False, client_factory=cd.default_llm_client):
-    fail_stale_uploads(url, key)
+    # QA pass, 2026-12-19 (worker/job-queue rotation, Finding 594): fail_stale_uploads()
+    # sat here unguarded - a failure in ITS OWN read (a transient Supabase
+    # error on the "classifying" stuck-row query) raised straight out of this
+    # call, aborting this entire poll_once() BEFORE the real pending
+    # classification_requested read just below it ever ran. Every genuinely
+    # pending onboarding document classification was skipped for the whole
+    # invocation, because an unrelated housekeeping sweep failed. Same "one
+    # bad step must not block the real work" rule this file's own
+    # fail_stale_uploads() per-row guards already follow - just one level
+    # higher here, since this is the ONE call that precedes the real work
+    # rather than a batch processed alongside it. Identical shape already
+    # fixed for process_cv_jobs.py (Finding 579), process_pack_jobs.py
+    # (Finding 581), extract_cv_fields.py (Finding 582) and
+    # process_general_jobs.py (Finding 585) - never swept to this sibling
+    # bridge, the only one of the 6 job-queue bridges not yet covered.
+    try:
+        fail_stale_uploads(url, key)
+    except Exception as e:
+        system_alerts.record("onboarding_scan", f"The stale-reclaim sweep failed ({type(e).__name__}: {e}) - "
+                             "skipped for this pass, but pending onboarding document classifications are still "
+                             "being processed below", "warning", exc=e)
     uploads = supabase_request_all(
         url, key, "onboarding_uploads?status=eq.classification_requested&select=*&order=created_at.asc")
     if not uploads:

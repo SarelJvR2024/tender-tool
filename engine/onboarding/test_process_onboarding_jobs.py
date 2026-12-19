@@ -615,6 +615,44 @@ def test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap():
           [r["id"] for r in got] == list(range(2500)), [r["id"] for r in got[:3]] + ["..."])
 
 
+def test_poll_once_does_not_abort_the_whole_pass_when_fail_stale_uploads_itself_fails():
+    print("poll_once(): a crash in fail_stale_uploads()'s OWN read does not skip the real pending queue")
+    # Finding 594 (2026-12-19, worker/job-queue rotation): fail_stale_uploads()
+    # sat here unguarded - a transient failure in ITS OWN stuck-row read (a
+    # network blip, a 500 on the "classifying" query) raised straight out of
+    # poll_once(), aborting the whole invocation BEFORE the real
+    # classification_requested read a few lines below it ever ran. Every
+    # genuinely pending onboarding document classification was skipped for
+    # the whole pass, because an unrelated housekeeping sweep failed. Same
+    # "crash-before-real-work" shape already fixed for process_cv_jobs.py
+    # (Finding 579), process_pack_jobs.py (Finding 581), extract_cv_fields.py
+    # (Finding 582) and process_general_jobs.py (Finding 585) - this was the
+    # only one of the 6 job-queue bridges not yet covered.
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "status": "classification_requested"}])
+    original_db, original_fail_stale, original_process_upload = poj.supabase_request, poj.fail_stale_uploads, poj.process_upload
+    poj.supabase_request = db
+
+    def flaky_fail_stale(url, key, now=None):
+        raise RuntimeError("simulated transient Supabase failure in fail_stale_uploads' own read")
+    poj.fail_stale_uploads = flaky_fail_stale
+    attempted = []
+    poj.process_upload = lambda url, key, upload, client_factory=None: attempted.append(upload["id"]) or True
+    alerts = []
+    real_record = poj.system_alerts.record
+    poj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        n = poj.poll_once("url", "key")
+    finally:
+        poj.supabase_request, poj.fail_stale_uploads, poj.process_upload = original_db, original_fail_stale, original_process_upload
+        poj.system_alerts.record = real_record
+    check("poll_once() returns the count of uploads it actually handled, no crash", n == 1, n)
+    check("the real pending upload was still processed even though fail_stale_uploads() itself crashed",
+          attempted == ["u1"], attempted)
+    check("the stale-reclaim sweep's own failure is reported as its own alert, not silently lost",
+          any(a[0][0] == "onboarding_scan" and a[0][2] == "warning" and "stale-reclaim sweep failed" in a[0][1]
+              for a in alerts), alerts)
+
+
 def main():
     test_legit_double_dot_filename_is_not_rejected_by_the_guard()
     test_real_traversal_via_dotdot_segment_is_still_rejected()
@@ -632,6 +670,7 @@ def main():
     test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly()
     test_process_upload_classification_failed_marks_the_row_failed_without_raising()
     test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails()
+    test_poll_once_does_not_abort_the_whole_pass_when_fail_stale_uploads_itself_fails()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
     print(f"\n{len(FAILS)} failure(s)")
