@@ -51,19 +51,33 @@ def profile_from_company_rows(client, company_id, company=None):
             "has_cidb_grading": bool(company.get("cidb_grading")), "offices": offices}
 
 
-def all_company_profiles(client, include_test_companies=True):
+def all_company_profiles(client, include_test_companies=True, log=print):
     """[{company_id, legal_name, key, profile}] for every company in the
     system, synthetic test companies (companies.is_test_company, 0007)
     included. Sarel, 2026-10-17 (audit follow-up (a)): "Yes, let it for now,
     let it come up in the discovery results." include_test_companies=False
-    (the watch's --exclude-test-companies) leaves them out again."""
+    (the watch's --exclude-test-companies) leaves them out again.
+
+    One company's profile failing to build (a transient DB read error on
+    its own experience_items/company_offices rows, found live via a direct
+    repro) is logged and skipped, never fatal - the same "one bad X never
+    stops the whole run" discipline gov_sources.fetch_all() and
+    attach_scope_enrichment() already use. Before this, profile_from_company_rows()
+    ran straight inside this loop with no guard: one company's own transient
+    fetch failure raised uncaught, crashing this entire call before ANY
+    company's profile was built - the whole national Discovery watch run lost
+    for every company that cycle, not just the one with the failing read."""
     rows = client.select("companies")
     out = []
     for c in sorted(rows, key=lambda r: (r.get("legal_name") or "", r["id"])):
         if c.get("is_test_company") and not include_test_companies:
             continue
-        out.append({"company_id": c["id"], "legal_name": c.get("legal_name"), "key": c["id"],
-                    "profile": profile_from_company_rows(client, c["id"], c)})
+        try:
+            profile = profile_from_company_rows(client, c["id"], c)
+        except Exception as e:
+            log(f"  WARNING: company profile for {c.get('legal_name') or c['id']} failed: {e}")
+            continue
+        out.append({"company_id": c["id"], "legal_name": c.get("legal_name"), "key": c["id"], "profile": profile})
     return out
 
 
