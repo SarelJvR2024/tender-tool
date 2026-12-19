@@ -182,6 +182,18 @@ def pdf_text_or_error(path):
 _ZIP_MEMBER_MAX_BYTES = 300 * 1024 * 1024  # 300MB - generous for a real drawing-heavy tender pack
 _ZIP_TOTAL_MAX_BYTES = 1024 * 1024 * 1024  # 1GB per zip, across all its members combined
 
+_TEXT_FILE_MAX_BYTES = 100 * 1024 * 1024  # 100MB - same cap as Findings 589/591's
+# MAX_DOCUMENT_BYTES/MAX_RESPONSE_BYTES (process_general_jobs.py, source_http.py).
+# Every other format branch below (pdf/docx/doc) is wrapped in try/except and
+# degrades a bad document to doc["unreadable"] instead of raising - the "txt"
+# branch was the one left bare: a plain .read() with no size cap and no
+# exception handling, so one oversized or unopenable .txt attachment (a real,
+# legitimately-shaped document - not a decompression bomb) raised straight out
+# of read_document() uncaught, into extract_requirements()'s own unguarded list
+# comprehension, failing that tender's WHOLE extraction job and discarding
+# every other document's already-successful read. Standing QA/robustness
+# review, Finding 593.
+
 
 def collect_documents(paths, work_dir):
     """Expands dirs and zips into a flat list of {name, path, format}. Zips are
@@ -298,7 +310,15 @@ def read_document(doc, work_dir):
         else:
             doc["unreadable"] = "LibreOffice could not convert this legacy .doc"
     elif fmt == "txt":
-        text = open(doc["path"], encoding="utf-8", errors="replace").read()
+        try:
+            size = os.path.getsize(doc["path"])
+            if size > _TEXT_FILE_MAX_BYTES:
+                doc["unreadable"] = (f"too large to read as plain text ({size} bytes, over the "
+                                      f"{_TEXT_FILE_MAX_BYTES // (1024 * 1024)}MB cap) - re-upload it as a PDF")
+            else:
+                text = open(doc["path"], encoding="utf-8", errors="replace").read()
+        except OSError as e:
+            doc["unreadable"] = f"could not open it: {e}"
     else:
         # A file whose extension isn't one of the above (a raw scanned .jpg/
         # .png, or a title like "SBD Forms Part A.1" whose trailing ".1" was

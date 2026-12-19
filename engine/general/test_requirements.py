@@ -483,6 +483,58 @@ def check_zip_decompression_bomb_is_capped():
               len(docs3) == 1 and docs3[0]["format"] == "txt" and not docs3[0].get("unreadable"), docs3)
 
 
+def check_oversized_or_unreadable_txt_document_does_not_crash_the_batch():
+    print("\nFinding 593 (standing QA/robustness review): read_document()'s 'txt' branch "
+          "had no size cap and no try/except, unlike every sibling format - one oversized "
+          "or unopenable .txt attachment must degrade to that document's own 'unreadable', "
+          "not raise out of extract_requirements()'s own document loop and lose every other "
+          "document's already-successful read.")
+    with tempfile.TemporaryDirectory() as d:
+        # An oversized, but otherwise perfectly ordinary, plain-text attachment -
+        # not a decompression bomb, just a real document bigger than the cap.
+        big = os.path.join(d, "huge_spec.txt")
+        with open(big, "w") as f:
+            f.write("A" * (2 * 1024 * 1024))
+        old_cap = req._TEXT_FILE_MAX_BYTES
+        req._TEXT_FILE_MAX_BYTES = 1024 * 1024  # patched small for a fast test
+        try:
+            doc = req.read_document({"name": "huge_spec.txt", "path": big, "format": "txt"}, d)
+        finally:
+            req._TEXT_FILE_MAX_BYTES = old_cap
+        check("the oversized txt is flagged unreadable, text left empty",
+              doc["text"] == "" and bool(doc.get("unreadable")), doc)
+
+        # A .txt entry whose underlying file can't be opened (vanished, race,
+        # or any other real I/O failure) - every sibling branch already
+        # degrades gracefully to 'unreadable'; this one used to raise straight
+        # out of read_document() uncaught.
+        missing = os.path.join(d, "scope_clarification.txt")  # never created
+        good = os.path.join(d, "good_readable_doc.txt")
+        with open(good, "w") as f:
+            f.write("real scope of works text")
+        try:
+            results = [req.read_document(dd, d) for dd in (
+                {"name": "good_readable_doc.txt", "path": good, "format": "txt"},
+                {"name": "scope_clarification.txt", "path": missing, "format": "txt"},
+            )]
+        except Exception as e:
+            check("the batch does not crash on one unopenable txt document", False, f"{type(e).__name__}: {e}")
+        else:
+            check("the unopenable doc is flagged unreadable, not raised",
+                  bool(results[1].get("unreadable")), results[1])
+            check("the OTHER document in the same batch is still read correctly",
+                  results[0]["text"] == "real scope of works text" and not results[0].get("unreadable"), results[0])
+
+        # An ordinary small txt document must still read normally, unaffected
+        # by the guard.
+        ok = os.path.join(d, "notice.txt")
+        with open(ok, "w") as f:
+            f.write("a perfectly ordinary tender notice")
+        doc_ok = req.read_document({"name": "notice.txt", "path": ok, "format": "txt"}, d)
+        check("an ordinary small txt document still reads normally, unaffected by the guard",
+              doc_ok["text"] == "a perfectly ordinary tender notice" and not doc_ok.get("unreadable"), doc_ok)
+
+
 def check_docx_zip_bomb_guard_caps_python_docx_parse():
     print("\nStanding review (2026-11-09): docx_text() opens a .docx (itself a zip "
           "container) directly via python-docx, a SEPARATE path from collect_documents()'s "
@@ -590,6 +642,7 @@ def main():
     check_combined_bulletin_detection()
     check_person_registration_detection()
     check_zip_decompression_bomb_is_capped()
+    check_oversized_or_unreadable_txt_document_does_not_crash_the_batch()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
 
