@@ -60,6 +60,19 @@ type SupabaseService = SupabaseClient;
  * Split out from main() so the ordering below is independently testable with
  * a mocked Supabase client - this exact ordering is the fix for a real bug
  * found 2026-11-06 (see this function's own recipients-before-claim comment).
+ *
+ * Finding 597 (standing solution-architect review, notify rotation): each
+ * candidate's own processing is now wrapped in its own try/catch - the same
+ * "batch non-isolation" bug class already fixed this session for
+ * send-discovered-tenders.ts (Finding 590) and its own siblings (521, 577,
+ * 581-586, 588). Before this fix, one candidate's own criticalBidRecipients()
+ * call throwing (a real possibility: the underlying supabase-js fetch layer
+ * can reject/throw rather than resolve to `{error}` on a genuine network
+ * failure, the same fact Finding 590's own investigation already confirmed
+ * for this codebase) crashed straight out of this for loop - every
+ * tender/company/threshold candidate that would have iterated after it
+ * silently never got its own "closing in 3 days / 24 hours" reminder, with
+ * nothing in the logs but the one candidate's own stack trace.
  */
 export async function processDeadlineReminderCandidates(
   supabase: SupabaseService,
@@ -71,63 +84,68 @@ export async function processDeadlineReminderCandidates(
   let skippedNoMembers = 0;
 
   for (const { tender, companyId, daysLeft, threshold } of candidates) {
-    // Recipients looked up and checked BEFORE the one-time claim, not after
-    // (standing review, 2026-11-06 - the same "claim before something that
-    // can genuinely fail/be empty" bug class scripts/send-returnables-digest.ts
-    // was already fixed for, 2026-10-30, just under a different RPC name
-    // - record_deadline_reminder_sent, not claim_notification - so the prior
-    // pass's grep for claim_notification callers never found this one).
-    // record_deadline_reminder_sent's own claim is a one-time-ever token
-    // (this file's own header comment); claiming it for a company with zero
-    // registered members, then never sending because of that, would
-    // permanently waste this exact tender/company/threshold reminder - even
-    // after that company later adds a member, days before the same tender's
-    // closing date.
-    const recipients = await criticalBidRecipients(supabase, companyId);
-    if (recipients.length === 0) {
-      skippedNoMembers++;
-      continue;
-    }
+    try {
+      // Recipients looked up and checked BEFORE the one-time claim, not after
+      // (standing review, 2026-11-06 - the same "claim before something that
+      // can genuinely fail/be empty" bug class scripts/send-returnables-digest.ts
+      // was already fixed for, 2026-10-30, just under a different RPC name
+      // - record_deadline_reminder_sent, not claim_notification - so the prior
+      // pass's grep for claim_notification callers never found this one).
+      // record_deadline_reminder_sent's own claim is a one-time-ever token
+      // (this file's own header comment); claiming it for a company with zero
+      // registered members, then never sending because of that, would
+      // permanently waste this exact tender/company/threshold reminder - even
+      // after that company later adds a member, days before the same tender's
+      // closing date.
+      const recipients = await criticalBidRecipients(supabase, companyId);
+      if (recipients.length === 0) {
+        skippedNoMembers++;
+        continue;
+      }
 
-    const { data: claimed, error: claimError } = await supabase.rpc("record_deadline_reminder_sent", {
-      p_tender_id: tender.id,
-      p_company_id: companyId,
-      p_threshold_days: threshold,
-    });
-    if (claimError) {
-      console.error(`record_deadline_reminder_sent failed for tender ${tender.id}, company ${companyId}`, claimError);
-      continue;
-    }
-    if (!claimed) {
-      skippedAlreadySent++;
-      continue;
-    }
-
-    const contractLabel = tender.contract_no || tender.description || "Tender";
-    const { subject, html, text } = deadlineReminderEmail({
-      contractLabel,
-      closingDate: tender.closing_date!,
-      daysLeft,
-      appUrl,
-      tenderId: tender.id,
-    });
-
-    for (const email of recipients) {
-      const result = await sendTransactionalEmail({ to: email, subject, html, text });
-      if (result.status === "sent") sent++;
-      else console.log(`  ${result.status} -> ${email} (${contractLabel})`);
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: `deadline-reminder-${tender.id}-${companyId}-${threshold}-${email}`,
-        p_notification_type: "deadline_reminder",
-        p_recipient_email: email,
-        p_company_id: companyId,
+      const { data: claimed, error: claimError } = await supabase.rpc("record_deadline_reminder_sent", {
         p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: result.status,
-        p_resend_id: result.status === "sent" ? result.resendId : null,
-        p_error: result.status === "failed" ? result.error : null,
+        p_company_id: companyId,
+        p_threshold_days: threshold,
       });
-      if (logError) console.error("record_notification_sent failed for deadline_reminder", logError);
+      if (claimError) {
+        console.error(`record_deadline_reminder_sent failed for tender ${tender.id}, company ${companyId}`, claimError);
+        continue;
+      }
+      if (!claimed) {
+        skippedAlreadySent++;
+        continue;
+      }
+
+      const contractLabel = tender.contract_no || tender.description || "Tender";
+      const { subject, html, text } = deadlineReminderEmail({
+        contractLabel,
+        closingDate: tender.closing_date!,
+        daysLeft,
+        appUrl,
+        tenderId: tender.id,
+      });
+
+      for (const email of recipients) {
+        const result = await sendTransactionalEmail({ to: email, subject, html, text });
+        if (result.status === "sent") sent++;
+        else console.log(`  ${result.status} -> ${email} (${contractLabel})`);
+        const { error: logError } = await supabase.rpc("record_notification_sent", {
+          p_idempotency_key: `deadline-reminder-${tender.id}-${companyId}-${threshold}-${email}`,
+          p_notification_type: "deadline_reminder",
+          p_recipient_email: email,
+          p_company_id: companyId,
+          p_tender_id: tender.id,
+          p_subject: subject,
+          p_status: result.status,
+          p_resend_id: result.status === "sent" ? result.resendId : null,
+          p_error: result.status === "failed" ? result.error : null,
+        });
+        if (logError) console.error("record_notification_sent failed for deadline_reminder", logError);
+      }
+    } catch (e) {
+      console.error(`deadline reminder failed for tender ${tender.id}, company ${companyId} - skipping, other candidates still processed`, e);
+      continue;
     }
   }
 

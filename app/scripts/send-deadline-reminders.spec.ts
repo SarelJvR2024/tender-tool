@@ -84,6 +84,45 @@ describe("processDeadlineReminderCandidates", () => {
 
     expect(result).toEqual({ sent: 0, skippedAlreadySent: 1, skippedNoMembers: 0 });
   });
+
+  it("one candidate's own rpc throw does not stop later candidates from still being processed (Finding 597 - per-candidate isolation)", async () => {
+    // Real bug: before this fix, processDeadlineReminderCandidates()'s own
+    // for loop had no try/catch around a candidate's own processing - a
+    // Supabase client exception for one candidate (company_notification_recipients
+    // itself can throw rather than resolve to `{error}` on a genuine
+    // network failure, the same fact Finding 590 already confirmed for this
+    // codebase) crashed the whole function, so every candidate after the
+    // failing one silently never got its own deadline reminder.
+    const calls: string[] = [];
+    const supabase = {
+      rpc: vi.fn(async (name: string, params: Record<string, unknown>) => {
+        calls.push(`${name}:${params.p_company_id ?? ""}`);
+        if (name === "company_notification_recipients" && params.p_company_id === "company-A") {
+          throw new Error("network blip for company A");
+        }
+        if (name === "company_notification_recipients") {
+          return { data: [{ email: "b@example.com" }], error: null };
+        }
+        if (name === "record_deadline_reminder_sent") return { data: true, error: null };
+        if (name === "record_notification_sent") return { data: null, error: null };
+        return { data: null, error: null };
+      }),
+    };
+
+    const candidates = [
+      candidate({ companyId: "company-A" }),
+      candidate({ companyId: "company-B", tender: { ...candidate().tender, id: "tender-2" } }),
+    ];
+
+    // Before the fix, company A's own throw propagated straight out of this
+    // call - the test itself would fail with an unhandled rejection here.
+    const result = await processDeadlineReminderCandidates(supabase as never, candidates, "https://app.example");
+
+    // Company B must still be reached and claimed despite company A's own throw.
+    expect(calls.some((c) => c.includes("company-A"))).toBe(true);
+    expect(calls.some((c) => c.startsWith("record_deadline_reminder_sent:company-B"))).toBe(true);
+    expect(result.skippedNoMembers).toBe(0);
+  });
 });
 
 // QA finding (2026-11-12): nothing ever clears/marks stale tenders.closing_date
