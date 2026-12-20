@@ -28,7 +28,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -815,6 +817,48 @@ def test_cv_download_target_uses_the_safe_storage_path_not_the_raw_original_file
         shutil.rmtree(work, ignore_errors=True)
 
 
+class _OversizedBodyHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(self.server.body_size))
+        self.end_headers()
+        try:
+            self.wfile.write(b"A" * self.server.body_size)
+        except BrokenPipeError:
+            pass  # client closed as soon as it saw the oversized Content-Length - expected
+
+    def log_message(self, *a):
+        pass  # keep test output quiet
+
+
+def test_supabase_rest_download_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory():
+    print("\nFinding 600 (standing QA/robustness review, worker/job-queue rotation): "
+          "SupabaseRest.download() - used for every vault document, CV upload, and SANRAL/tender "
+          "template this bridge pulls from Storage - read a whole response into memory with no size "
+          "check at all, unlike the sibling guards in assess_tender.py/download_discovered_documents.py/"
+          "process_general_jobs.py's own _http_get(). A real OOM risk from one oversized upload.")
+    for size, expect_reject in ((1024, False), (ppj.MAX_DOCUMENT_BYTES + 1024, True)):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _OversizedBodyHandler)
+        srv.body_size = size
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        client = ppj.SupabaseRest(f"http://127.0.0.1:{port}", "fakekey")
+        work = tempfile.mkdtemp()
+        try:
+            dest = os.path.join(work, "out.bin")
+            rejected = False
+            try:
+                client.download("bucket", "path/to/file", dest)
+            except ValueError:
+                rejected = True
+            check(f"size {size}: rejected past the cap == {expect_reject}", rejected == expect_reject,
+                  f"rejected={rejected}")
+        finally:
+            srv.shutdown()
+            shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     test_fail_stale_jobs_recovers_a_stuck_sanral_job_and_survives_a_malformed_one()
     test_adapt_person_carries_sacnasp_and_sagc_through()
@@ -831,6 +875,7 @@ def main():
     test_sync_tender_requirements_and_b7_setup_alerts_carry_company_id()
     test_sync_tender_requirements_mid_batch_insert_failure_does_not_strand_a_tender_on_a_partial_position_list()
     test_cv_download_target_uses_the_safe_storage_path_not_the_raw_original_filename()
+    test_supabase_rest_download_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

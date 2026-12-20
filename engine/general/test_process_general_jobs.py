@@ -19,7 +19,9 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -587,6 +589,48 @@ def test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_f
           client.removed == [(pgj.TENDER_DOCS_BUCKET, ["t1/technical_xlsm.xlsm"])], client.removed)
 
 
+class _OversizedBodyHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(self.server.body_size))
+        self.end_headers()
+        try:
+            self.wfile.write(b"A" * self.server.body_size)
+        except BrokenPipeError:
+            pass  # client closed as soon as it saw the oversized Content-Length - expected
+
+    def log_message(self, *a):
+        pass  # keep test output quiet
+
+
+def test_supabase_download_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory():
+    print("\nFinding 600 (standing QA/robustness review, worker/job-queue rotation): "
+          "Supabase.download() - used for every vault document, assignment upload, evidence item and "
+          "CV this bridge pulls from Storage in gather_pack_inputs() - read a whole response into "
+          "memory with no size check at all, unlike this file's own _http_get(). A real OOM risk from "
+          "one oversized upload.")
+    for size, expect_reject in ((1024, False), (pgj.STORAGE_MAX_DOCUMENT_BYTES + 1024, True)):
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _OversizedBodyHandler)
+        srv.body_size = size
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        client = pgj.Supabase(f"http://127.0.0.1:{port}", "fakekey")
+        work = tempfile.mkdtemp()
+        try:
+            dest = os.path.join(work, "out.bin")
+            rejected = False
+            try:
+                client.download("bucket", "path/to/file", dest)
+            except ValueError:
+                rejected = True
+            check(f"size {size}: rejected past the cap == {expect_reject}", rejected == expect_reject,
+                  f"rejected={rejected}")
+        finally:
+            srv.shutdown()
+            shutil.rmtree(work, ignore_errors=True)
+
+
 def main():
     test_fail_stale_jobs_recovers_a_stuck_general_job()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
@@ -599,6 +643,7 @@ def main():
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
+    test_supabase_download_rejects_a_response_past_the_size_cap_instead_of_reading_it_all_into_memory()
 
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)

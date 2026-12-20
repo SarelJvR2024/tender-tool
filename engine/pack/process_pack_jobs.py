@@ -152,18 +152,50 @@ CONTENT_TYPES = {".pdf": "application/pdf", ".xlsm": "application/vnd.ms-excel.s
 NOT_NULL = object()
 
 
+MAX_DOCUMENT_BYTES = 100 * 1024 * 1024  # 100MB - same cap and same reasoning as
+# engine/discovery/assess_tender.py's own MAX_DOCUMENT_BYTES and
+# engine/general/process_general_jobs.py's own independent copy of the
+# identical guard (Finding 590): nothing in SupabaseRest.download() ever
+# checked a size before reading a whole Storage response into memory - a
+# real OOM risk for this worker from one oversized company/tender document
+# (a vault upload, a CV, a technical/financial template). Standing
+# QA/robustness review, Finding 600: that guard covers two outbound-HTTP
+# fetchers in this engine family but was never swept to this bridge's own
+# Storage download path.
+
+
+def _read_bounded(r, max_bytes=MAX_DOCUMENT_BYTES):
+    """Reads at most max_bytes+1 bytes from an open response, raising
+    ValueError if the real body is larger - Content-Length is checked first
+    (fails fast without reading anything) but the bounded read() is what
+    actually enforces the cap, since Content-Length can be absent or wrong.
+    Same logic as process_general_jobs._read_bounded()."""
+    declared = r.headers.get("Content-Length")
+    if declared:
+        try:
+            declared_n = int(declared)
+        except ValueError:
+            declared_n = None  # not parseable - the bounded read below is authoritative anyway
+        if declared_n is not None and declared_n > max_bytes:
+            raise ValueError(f"declared Content-Length {declared} exceeds the {max_bytes}-byte cap")
+    data = r.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"response exceeds the {max_bytes}-byte cap (stopped at {len(data)} bytes)")
+    return data
+
+
 class SupabaseRest:
     def __init__(self, url, key):
         self.url, self.key = url.rstrip("/"), key
 
-    def _req(self, method, path, body=None, headers=None, raw=None):
+    def _req(self, method, path, body=None, headers=None, raw=None, max_bytes=None):
         h = {"apikey": self.key, "Authorization": f"Bearer {self.key}"}
         h.update(headers or {})
         data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
         req = urllib.request.Request(f"{self.url}{path}", data=data, method=method, headers=h)
         try:
             with urllib.request.urlopen(req, timeout=120) as r:
-                return r.read()
+                return _read_bounded(r, max_bytes) if max_bytes else r.read()
         except urllib.error.HTTPError as e:
             raise RuntimeError(f"{method} {path} failed: {e.code} {e.read().decode()[:300]}")
 
@@ -230,7 +262,7 @@ class SupabaseRest:
         return json.loads(out) if out else []
 
     def download(self, bucket, path, dest):
-        data = self._req("GET", f"/storage/v1/object/{bucket}/{urllib.parse.quote(path)}")
+        data = self._req("GET", f"/storage/v1/object/{bucket}/{urllib.parse.quote(path)}", max_bytes=MAX_DOCUMENT_BYTES)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         with open(dest, "wb") as f:
             f.write(data)
