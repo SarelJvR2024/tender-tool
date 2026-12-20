@@ -295,4 +295,60 @@ describe("runClarificationWindow", () => {
     expect(result.candidates).toBe(manyTasks.length);
     expect(dryRunRows.length).toBe(manyTasks.length);
   });
+
+  it("one task's own pipeline_stage lookup REJECTING (not just resolving with an error) does not crash the whole stage, losing every other task's reminder (Finding 605)", async () => {
+    // Real gap found this pass (compliance/reminders rotation, 39th lap):
+    // this stageByKey-building loop had no try/catch around its own
+    // `await` at all. Every other per-item isolation fix in this window
+    // (Findings 583/590/592/597/598/599/603...) rests on the same
+    // confirmed fact: a real supabase-js call can genuinely REJECT
+    // (throw), not just resolve to `{ data, error }`, on a transient
+    // network failure. Before this fix, task-a's own lookup rejecting
+    // would crash runClarificationWindow() entirely (and, since main()
+    // awaits all 3 stages with no try/catch of its own, the whole
+    // script), discarding task-b's already-computed candidate too.
+    const taskA = {
+      id: "task-a", company_id: "company-a", tender_id: "tender-a", description: "Submit clarification questions",
+      due_date: daysFromToday(10), status: "open", kind: "clarification",
+      tenders: { id: "tender-a", contract_no: "a", description: "a", buyer: "SANRAL" },
+    };
+    const taskB = {
+      id: "task-b", company_id: "company-b", tender_id: "tender-b", description: "Submit clarification questions",
+      due_date: daysFromToday(10), status: "open", kind: "clarification",
+      tenders: { id: "tender-b", contract_no: "b", description: "b", buyer: "SANRAL" },
+    };
+    let claimedForB = false;
+    const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") return { data: [{ email: "bids@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      if (name === "record_operational_alert_sent") {
+        if (args?.p_company_id === "company-b") claimedForB = true;
+        return { data: true, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => {
+      if (table === "tender_tasks") return makeBuilder([taskA, taskB]);
+      if (table === "tender_packs") {
+        return {
+          select: () => ({
+            eq: (_col: string, companyId: string) => ({
+              eq: () => ({
+                maybeSingle: () =>
+                  companyId === "company-a"
+                    ? Promise.reject(new Error("simulated network failure reading pipeline_stage"))
+                    : Promise.resolve({ data: { pipeline_stage: "building" }, error: null }),
+              }),
+            }),
+          }),
+        };
+      }
+      throw new Error(`unexpected table ${table}`);
+    });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const supabase = { from, rpc } as never;
+    await expect(runClarificationWindow(supabase, "https://app.example", baseOpts, [])).resolves.toBeDefined();
+    expect(claimedForB).toBe(true);
+    expect(consoleErrorSpy).toHaveBeenCalled();
+    consoleErrorSpy.mockRestore();
+  });
 });

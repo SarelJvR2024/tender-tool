@@ -345,8 +345,29 @@ export async function runClarificationWindow(supabase: SupabaseService, appUrl: 
   for (const task of tasks) {
     const key = `${task.company_id}:${task.tender_id}`;
     if (stageByKey.has(key)) continue;
-    const { data: pack } = await supabase.from("tender_packs").select("pipeline_stage").eq("company_id", task.company_id).eq("tender_id", task.tender_id).maybeSingle();
-    stageByKey.set(key, pack?.pipeline_stage ?? null);
+    // Finding 605 (standing QA/robustness review, compliance/reminders
+    // rotation): this per-task lookup had no try/catch at all, unlike
+    // every other per-item isolation fix in this window (Findings 583/
+    // 590/592/597/598/599/603...), all of which rest on the same
+    // confirmed fact - a real supabase-js call can genuinely REJECT
+    // (throw), not just resolve to `{ data, error }`, on a transient
+    // network failure. An uncaught rejection here, for even ONE task out
+    // of potentially hundreds across every company, used to propagate
+    // straight out of this function and out of main() (which awaits all
+    // 3 stages with no try/catch of its own), killing the entire script
+    // and losing the clarification-window stage's reminder for EVERY
+    // other task, not just the one whose lookup failed. Falls back to
+    // "unknown" (null) on a thrown error, same as the existing "no
+    // tender_packs row at all" case this function already treats as
+    // kept/not-suppressed (see isClarificationCandidate()'s own header) -
+    // only the crash is new here; the fallback behaviour is unchanged.
+    try {
+      const { data: pack } = await supabase.from("tender_packs").select("pipeline_stage").eq("company_id", task.company_id).eq("tender_id", task.tender_id).maybeSingle();
+      stageByKey.set(key, pack?.pipeline_stage ?? null);
+    } catch (e) {
+      console.error(`clarification-window: pipeline_stage lookup threw for company ${task.company_id}, tender ${task.tender_id} - treating as unknown (kept, not suppressed), other tasks still processed`, e);
+      stageByKey.set(key, null);
+    }
   }
 
   const candidates = clarificationWindowCandidates(tasks, daysUntil, (task) => stageByKey.get(`${task.company_id}:${task.tender_id}`));
