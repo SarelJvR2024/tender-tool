@@ -174,43 +174,57 @@ export async function runPrintCutoff(supabase: SupabaseService, appUrl: string, 
   const candidates = printCutoffCandidates(packs, tendersById);
   let sent = 0;
   for (const { pack, tender, hoursLeft } of candidates) {
-    // Recipients resolved and checked BEFORE the one-time
-    // record_operational_alert_sent claim, not after (standing review,
-    // 2026-11-06 - same "claim before something that can genuinely be
-    // empty" bug class scripts/send-returnables-digest.ts/
-    // send-deadline-reminders.ts were fixed for; this file's own claim()
-    // uses a DIFFERENT RPC name, record_operational_alert_sent, which is
-    // why the 2026-10-30 pass's grep for claim_notification callers never
-    // caught these 3 stages). A zero-recipients company would otherwise
-    // permanently burn this tender/company's one-shot 48h print-cutoff
-    // alert, even after that company later adds an opted-in recipient,
-    // hours before the same tender's own print/transit deadline.
-    const recipients = await companyRecipients(supabase, pack.company_id);
-    if (!opts.dryRun && recipients.length === 0) continue;
-    const firstClaim = await claim(supabase, "print_cutoff", tender.id, pack.company_id, "48h", opts);
-    if (!firstClaim) continue;
-    const deadline = printSignDeadline({
-      closingDate: tender.closing_date,
-      submissionType: pack.submission_type,
-      estimatedPrintHours: pack.estimated_print_hours,
-      estimatedTransitHours: pack.estimated_transit_hours,
-      dispatchStatus: pack.dispatch_status,
-    });
-    if (!deadline) continue;
-    const contractLabel = tender.contract_no || tender.description || "Tender";
-    const { subject, html, text } = printCutoffEmail({ contractLabel, printSignDeadline: deadline.toISOString(), hoursLeft, appUrl, tenderId: tender.id });
-    if (opts.dryRun) {
-      dryRunRows.push({
-        companyName: await companyName(supabase, pack.company_id), companyId: pack.company_id, recipients, targetItems: contractLabel, subject,
-        status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+    // Finding 603 (standing QA/robustness review): this whole body is now
+    // one try/catch per candidate - the "one stage's error doesn't stop
+    // the other" guarantee this file's own header/main() comments already
+    // claimed (citing a runStage() helper that never actually existed)
+    // only held across stages, not across candidates WITHIN a stage. Any
+    // supabase-js rpc() call below (companyRecipients()/claim()/
+    // logSend()) can genuinely reject rather than resolve to `{error}` on
+    // a real network failure - before this fix, that uncaught rejection
+    // for one candidate killed this entire loop, silently discarding
+    // every other candidate still to iterate, not just the broken one.
+    try {
+      // Recipients resolved and checked BEFORE the one-time
+      // record_operational_alert_sent claim, not after (standing review,
+      // 2026-11-06 - same "claim before something that can genuinely be
+      // empty" bug class scripts/send-returnables-digest.ts/
+      // send-deadline-reminders.ts were fixed for; this file's own claim()
+      // uses a DIFFERENT RPC name, record_operational_alert_sent, which is
+      // why the 2026-10-30 pass's grep for claim_notification callers never
+      // caught these 3 stages). A zero-recipients company would otherwise
+      // permanently burn this tender/company's one-shot 48h print-cutoff
+      // alert, even after that company later adds an opted-in recipient,
+      // hours before the same tender's own print/transit deadline.
+      const recipients = await companyRecipients(supabase, pack.company_id);
+      if (!opts.dryRun && recipients.length === 0) continue;
+      const firstClaim = await claim(supabase, "print_cutoff", tender.id, pack.company_id, "48h", opts);
+      if (!firstClaim) continue;
+      const deadline = printSignDeadline({
+        closingDate: tender.closing_date,
+        submissionType: pack.submission_type,
+        estimatedPrintHours: pack.estimated_print_hours,
+        estimatedTransitHours: pack.estimated_transit_hours,
+        dispatchStatus: pack.dispatch_status,
       });
-      continue;
-    }
-    const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
-    for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "print_sign_cutoff", `${opts.testRecipient ? "test-" : ""}print-cutoff-${tender.id}-${pack.company_id}-${to}`, to, pack.company_id, tender.id, subject, result);
+      if (!deadline) continue;
+      const contractLabel = tender.contract_no || tender.description || "Tender";
+      const { subject, html, text } = printCutoffEmail({ contractLabel, printSignDeadline: deadline.toISOString(), hoursLeft, appUrl, tenderId: tender.id });
+      if (opts.dryRun) {
+        dryRunRows.push({
+          companyName: await companyName(supabase, pack.company_id), companyId: pack.company_id, recipients, targetItems: contractLabel, subject,
+          status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+        });
+        continue;
+      }
+      const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
+      for (const to of sendTo) {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "print_sign_cutoff", `${opts.testRecipient ? "test-" : ""}print-cutoff-${tender.id}-${pack.company_id}-${to}`, to, pack.company_id, tender.id, subject, result);
+      }
+    } catch (e) {
+      console.error(`print-cutoff alert failed for tender ${tender.id}, company ${pack.company_id} - skipping, other candidates still processed`, e);
     }
   }
   return { sent, candidates: candidates.length };
@@ -274,33 +288,39 @@ export async function runBriefingReminders(supabase: SupabaseService, appUrl: st
   }
   let sent = 0;
   for (const { tender, companyId, daysLeft, threshold } of candidates) {
-    // Same recipients-before-claim fix as runPrintCutoff() above, for the
-    // identical reason - see that function's own comment.
-    const recipients = await companyRecipients(supabase, companyId);
-    if (!opts.dryRun && recipients.length === 0) continue;
-    const firstClaim = await claim(supabase, "briefing", tender.id, companyId, String(threshold), opts);
-    if (!firstClaim) continue;
-    const contractLabel = tender.contract_no || tender.description || "Tender";
-    const { subject, html, text } = briefingReminderEmail({
-      contractLabel,
-      briefingDate: tender.briefing_date!,
-      briefingTime: tender.briefing_time,
-      daysLeft,
-      appUrl,
-      tenderId: tender.id,
-    });
-    if (opts.dryRun) {
-      dryRunRows.push({
-        companyName: await companyName(supabase, companyId), companyId, recipients, targetItems: contractLabel, subject,
-        status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+    // Finding 603: per-candidate isolation, same reason/shape as
+    // runPrintCutoff() above - see that function's own comment.
+    try {
+      // Same recipients-before-claim fix as runPrintCutoff() above, for the
+      // identical reason - see that function's own comment.
+      const recipients = await companyRecipients(supabase, companyId);
+      if (!opts.dryRun && recipients.length === 0) continue;
+      const firstClaim = await claim(supabase, "briefing", tender.id, companyId, String(threshold), opts);
+      if (!firstClaim) continue;
+      const contractLabel = tender.contract_no || tender.description || "Tender";
+      const { subject, html, text } = briefingReminderEmail({
+        contractLabel,
+        briefingDate: tender.briefing_date!,
+        briefingTime: tender.briefing_time,
+        daysLeft,
+        appUrl,
+        tenderId: tender.id,
       });
-      continue;
-    }
-    const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
-    for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "briefing_reminder", `${opts.testRecipient ? "test-" : ""}briefing-${tender.id}-${companyId}-${threshold}-${to}`, to, companyId, tender.id, subject, result);
+      if (opts.dryRun) {
+        dryRunRows.push({
+          companyName: await companyName(supabase, companyId), companyId, recipients, targetItems: contractLabel, subject,
+          status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+        });
+        continue;
+      }
+      const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
+      for (const to of sendTo) {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "briefing_reminder", `${opts.testRecipient ? "test-" : ""}briefing-${tender.id}-${companyId}-${threshold}-${to}`, to, companyId, tender.id, subject, result);
+      }
+    } catch (e) {
+      console.error(`briefing reminder failed for tender ${tender.id}, company ${companyId} - skipping, other candidates still processed`, e);
     }
   }
   return { sent, candidates: candidates.length };
@@ -354,35 +374,41 @@ export async function runClarificationWindow(supabase: SupabaseService, appUrl: 
   for (const { task, daysLeft, threshold } of candidates) {
     const tender = (task as unknown as { tenders: { id: string; contract_no: string | null; description: string | null; buyer: string | null } | null }).tenders;
     if (!tender) continue;
-    // Same recipients-before-claim fix as runPrintCutoff() above, for the
-    // identical reason - see that function's own comment.
-    const recipients = await companyRecipients(supabase, task.company_id);
-    if (!opts.dryRun && recipients.length === 0) continue;
-    const firstClaim = await claim(supabase, "clarification_window", tender.id, task.company_id, String(threshold), opts);
-    if (!firstClaim) continue;
-    const { subject, html, text } = clarificationWindowReminderEmail({
-      reference: tender.contract_no || tender.id,
-      tenderTitle: tender.description,
-      buyerShortName: tender.buyer || "the buyer",
-      taskDescription: task.description,
-      dueDate: task.due_date!,
-      daysLeft,
-      appUrl,
-      tenderId: tender.id,
-    });
-    if (opts.dryRun) {
-      dryRunRows.push({
-        companyName: await companyName(supabase, task.company_id), companyId: task.company_id, recipients,
-        targetItems: tender.contract_no || tender.id, subject,
-        status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+    // Finding 603: per-candidate isolation, same reason/shape as
+    // runPrintCutoff() above - see that function's own comment.
+    try {
+      // Same recipients-before-claim fix as runPrintCutoff() above, for the
+      // identical reason - see that function's own comment.
+      const recipients = await companyRecipients(supabase, task.company_id);
+      if (!opts.dryRun && recipients.length === 0) continue;
+      const firstClaim = await claim(supabase, "clarification_window", tender.id, task.company_id, String(threshold), opts);
+      if (!firstClaim) continue;
+      const { subject, html, text } = clarificationWindowReminderEmail({
+        reference: tender.contract_no || tender.id,
+        tenderTitle: tender.description,
+        buyerShortName: tender.buyer || "the buyer",
+        taskDescription: task.description,
+        dueDate: task.due_date!,
+        daysLeft,
+        appUrl,
+        tenderId: tender.id,
       });
-      continue;
-    }
-    const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
-    for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "clarification_window", `${opts.testRecipient ? "test-" : ""}clarification-${tender.id}-${task.company_id}-${threshold}-${to}`, to, task.company_id, tender.id, subject, result);
+      if (opts.dryRun) {
+        dryRunRows.push({
+          companyName: await companyName(supabase, task.company_id), companyId: task.company_id, recipients,
+          targetItems: tender.contract_no || tender.id, subject,
+          status: recipients.length === 0 ? "Skipped (no opted-in recipients)" : "Simulated OK",
+        });
+        continue;
+      }
+      const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
+      for (const to of sendTo) {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "clarification_window", `${opts.testRecipient ? "test-" : ""}clarification-${tender.id}-${task.company_id}-${threshold}-${to}`, to, task.company_id, tender.id, subject, result);
+      }
+    } catch (e) {
+      console.error(`clarification-window reminder failed for tender ${tender.id}, company ${task.company_id} - skipping, other candidates still processed`, e);
     }
   }
   return { sent, candidates: candidates.length };
