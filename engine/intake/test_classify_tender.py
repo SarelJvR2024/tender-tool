@@ -204,6 +204,82 @@ def test_classify_workbook_real_technical_financial_and_corrupt(tmp_path="/tmp")
     os.remove(corrupt_path)
 
 
+def _xlsm_with_unnamed_sheet(path):
+    """A minimal, real zip/OOXML workbook (valid enough for Workbook() to
+    construct successfully: root .rels, workbook.xml, workbook.xml.rels and
+    both worksheet parts all present) but with one <sheet> element missing
+    its own `name` attribute - syntactically unusual but not something
+    zipfile/lxml themselves reject, so Workbook(path) does not raise. Found
+    live, 2026-12-20 (QA rotation): fingerprint.sheet_order(wb) happily
+    returns None for that sheet's name (etree's own .get() on a missing
+    attribute), and fingerprint.detect_family() then calls re.match(pattern,
+    None) while scanning every sheet name - raising TypeError, uncaught,
+    because classify_workbook()'s own try/except only wraps the
+    open-and-read step (Workbook(path)/sheet_order(wb)), not the
+    detect_family(sheets) call one line below it, despite the function's own
+    docstring promising it always returns a dict."""
+    import zipfile
+    content_types = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                      '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                      '<Default Extension="xml" ContentType="application/xml"/>'
+                      '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                      '</Types>')
+    root_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                 '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                 '</Relationships>')
+    workbook_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                     '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                     'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                     '<sheets>'
+                     '<sheet r:id="rId1" sheetId="1"/>'  # no name attribute at all
+                     '<sheet name="FORM C2.4 TECH" r:id="rId2" sheetId="2"/>'
+                     '</sheets></workbook>')
+    workbook_rels = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                      '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                      '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+                      '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>'
+                      '</Relationships>')
+    sheet_xml = ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                 '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>')
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", root_rels)
+        z.writestr("xl/workbook.xml", workbook_xml)
+        z.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        z.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+        z.writestr("xl/worksheets/sheet2.xml", sheet_xml)
+    return path
+
+
+def test_classify_workbook_unnamed_sheet_is_unreadable_not_raised(tmp_path="/tmp"):
+    print("classify_workbook: a workbook with one <sheet> missing its own name attribute "
+          "is reported unreadable, not raised")
+    path = _xlsm_with_unnamed_sheet(os.path.join(tmp_path, "unnamed_sheet.xlsm"))
+    result = ct.classify_workbook(path)
+    check("reported unreadable, with an error message, rather than raising TypeError",
+          result["kind"] == "unreadable" and result["error"], result)
+    os.remove(path)
+
+
+def test_classify_documents_one_bad_workbook_does_not_lose_every_other_document(tmp_path="/tmp"):
+    print("classify_documents: one workbook with a nameless sheet must not crash the whole "
+          "intake, losing every other document's own classification")
+    bad_path = _xlsm_with_unnamed_sheet(os.path.join(tmp_path, "unnamed_sheet2.xlsm"))
+    with open(TECH_WORKBOOK, "rb") as src, open(os.path.join(tmp_path, "good_tech_copy.xlsm"), "wb") as dst:
+        dst.write(src.read())
+    good_path = os.path.join(tmp_path, "good_tech_copy.xlsm")
+    entries = [_doc_entry("bad.xlsm", bad_path, fmt="xlsm"), _doc_entry("good_tech.xlsm", good_path, fmt="xlsm")]
+    decision = ct.classify_documents(entries, buyer="SANRAL", all_text="SANRAL tender")
+    check("the bad workbook's own problem is noted, not silently dropped",
+          any("bad.xlsm" in n for n in decision["notes"]), decision["notes"])
+    check("the OTHER, perfectly good workbook was still classified - not lost along with the bad one",
+          decision["route"] == "sanral", decision)
+    os.remove(bad_path)
+    os.remove(good_path)
+
+
 def test_check_fingerprint_no_baseline_match_mismatch_and_corrupted_baseline(tmp_path="/tmp"):
     print("check_fingerprint: no stored baseline yet, a real match, a real mismatch, "
           "and a corrupted baseline file on disk")
@@ -570,6 +646,8 @@ def main():
     test_real_a_forms_heading_deep_in_the_document_is_still_found()
     test_docx_already_marked_unreadable_is_skipped_without_a_note()
     test_classify_workbook_real_technical_financial_and_corrupt()
+    test_classify_workbook_unnamed_sheet_is_unreadable_not_raised()
+    test_classify_documents_one_bad_workbook_does_not_lose_every_other_document()
     test_check_fingerprint_no_baseline_match_mismatch_and_corrupted_baseline()
     test_read_setup_against_the_real_fixture()
     test_read_setup_managerial_flag_accepts_the_same_wordings_as_the_sync_job()

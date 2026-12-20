@@ -117,14 +117,14 @@ def classify_workbook(path):
     try:
         wb = Workbook(path)
         sheets = fingerprint.sheet_order(wb)
-    except Exception as e:  # not a zip / not a workbook / damaged
+        family = fingerprint.detect_family(sheets)
+        if family != "UNKNOWN":
+            return {"kind": "technical", "family": family, "sheets": sheets, "error": None}
+        if "FORM C2.4 FIN" in sheets:
+            return {"kind": "financial", "family": None, "sheets": sheets, "error": None}
+        return {"kind": "other", "family": None, "sheets": sheets, "error": None}
+    except Exception as e:  # not a zip / not a workbook / damaged / a sheet with no name at all
         return {"kind": "unreadable", "family": None, "sheets": [], "error": f"could not open as a workbook: {e}"[:200]}
-    family = fingerprint.detect_family(sheets)
-    if family != "UNKNOWN":
-        return {"kind": "technical", "family": family, "sheets": sheets, "error": None}
-    if "FORM C2.4 FIN" in sheets:
-        return {"kind": "financial", "family": None, "sheets": sheets, "error": None}
-    return {"kind": "other", "family": None, "sheets": sheets, "error": None}
 
 
 def read_setup(technical_path):
