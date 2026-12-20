@@ -38163,3 +38163,41 @@ tender with an already-known one crashed with PostgREST's `PGRST102 "All object 
 - hit live on chunk 7 of the re-run. Fixed by always setting `first_seen_at`, with a regression
 test. Backfill relaunched after each fix; see git log / PR #98 / #99 for the full detail rather
 than duplicating it here.
+
+---
+
+## This pass (2026-12-20, standing QA/robustness review): item 224 - SANRAL pack rotation, 34th lap, genuine negative
+
+No new bug. Read `engine/sanral_fill.py`, `engine/fill_tender.py`, `engine/fill_conventional.py`,
+`engine/sanral_b7.py`, `engine/fill_financial.py`, `engine/fill_financial_hours.py` and
+`assemble_pack.py`'s SANRAL dispatch path end to end. Six leads traced with real evidence and
+ruled out (full detail in `QA-Edge-Case-Findings.md`, Finding 601):
+
+1. `fill_tender.py`/`fill_conventional.py`'s `key_persons` loop has no per-person `try/except` -
+   looked like this window's "batch non-isolation" shape (Findings 598/599), but every SANRAL key
+   person is a REQUIRED position: a pack skipping one is not a valid smaller submission, it's an
+   incomplete one. `process_pack_jobs.py`'s own caller already converts the raised error into a
+   clean job-failure message - fail-loud by design, not a bug.
+2. `adapt_person()` (process_pack_jobs.py) builds `"contact_phone"`; the fillers read
+   `pr["contact_number"]`. Traced the real data flow: `adapt_person()`'s output never reaches the
+   fillers - `confirm_pack.py` builds the actual `pack.yaml` and already performs this exact
+   rename before a project reaches a filler.
+3. `adapt_person()`'s direct `p["client_and_number"]` bracket access (no `.get()`, unlike its
+   siblings) - checked the schema: `client_and_number text not null` (migration 0001). Safe by
+   construction.
+4. Form B7's `f"{len(tes)} Targeted Enterprise"` dropdown label has no plural "-s" for 2+ entries
+   - `test_sanral_b7.py` already fills and confirms 4 Targeted Enterprises resolve correctly
+   against the real template, proving the ungrammatical singular label is what SANRAL's actual
+   template uses for every count. Already verified correct.
+5. Re-confirmed `sanral_fill.py`'s zip-bomb guard, dropdown-matching logic and B-BBEE/Form-B3
+   provenance logging, `sanral_b7.py`'s `check_plan()` NaN/bounds guards, and
+   `fill_financial_hours.py`'s hours-validation guard are each already hardened per their own
+   dated QA-pass comments - read in full, not trusted on the comment alone.
+6. Checked for a SANRAL-specific unswept instance of this window's unbounded-Storage-download fix
+   (Finding 600) and the "once-up-front batch helper" pattern (Finding 598) - neither exists:
+   SANRAL pack generation downloads through the same shared, now-fixed client, and has no
+   SANRAL-specific duplicate of either shared helper.
+
+Full-pagination open-PR cross-check (4 pages) done before and after: Finding 601 and item 224
+confirmed still unclaimed; PR #237/Finding 388 confirmed still the sole claimant of the
+`fill_person()` qualification-date lead.
