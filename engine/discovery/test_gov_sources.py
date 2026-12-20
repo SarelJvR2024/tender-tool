@@ -562,6 +562,57 @@ def test_merge_find_picks_newest_candidate_on_relisted_ref():
               by_ocid[old["ocid"]]["documents"] == [], by_ocid[old["ocid"]]["documents"])
 
 
+def test_merge_isolates_one_releases_own_bad_field_both_sides():
+    # Finding 604: _index() (called on the base portal/OCDS list before any
+    # direct source gets a chance to fold in) and merge()'s own per-release
+    # fold loop both ran ref_keys()/_find() with no try/except. ref_keys()
+    # hands a truthy non-string buyer straight to re.search() (`r.get("buyer")
+    # or ""` only substitutes on a FALSY buyer), which raises TypeError.
+    # Before this fix, one release with a malformed buyer - on EITHER side,
+    # the base list or a direct source - crashed this entire call, losing
+    # every other already-fetched/folded release from every source for that
+    # run. (A malformed buyer specifically from etenders_national.py's own
+    # OCDS-fallback normalize() is Finding 580/PR #516's own root-cause fix,
+    # a different file - this test pins the generic choke point itself,
+    # which stays exposed to any OTHER future bad field or source either
+    # way.)
+    print("gov_sources.merge(): one release's own bad field never takes down every other release")
+
+    def rel(ocid, contract, buyer, source):
+        return {"ocid": ocid, "contract_number": contract, "buyer": buyer, "source": source,
+                "closing_date": "2026-12-31T12:00:00+02:00", "is_closed": False, "listing_sources": [source],
+                "documents": [], "title": "t", "description": "d", "scm_reference": None,
+                "published_date": None, "opening_date": None, "procurement_category": None,
+                "province": None, "tender_type": None, "briefing": None}
+
+    # Base (portal/OCDS) list: one release's buyer is a dict, not a string.
+    portal_bad = rel("ocds-bad-base", "RFQ/1/2026", {"name": 12345}, "etenders_portal")
+    portal_good = rel("ocds-good-base", "RFQ/3/2026", "Good Dept", "etenders_portal")
+    direct_good = rel("ocds-good-direct", "RFQ/4/2026", "DBSA Good", "dbsa_procurement")
+    logs = []
+    merged = gov_sources.merge({"etenders_portal": [portal_bad, portal_good],
+                                "dbsa_procurement": [direct_good]}, log=logs.append)
+    check("base list: the good portal release and the good direct release both survive",
+          {"ocds-good-base", "ocds-good-direct"} <= {m["ocid"] for m in merged}, [m["ocid"] for m in merged])
+    check("base list: the bad release's own ref_keys() failure is logged, not raised",
+          any("ref_keys() failed" in line for line in logs), logs)
+
+    # Direct-source side: one release's buyer is malformed, its sibling isn't.
+    portal_base = rel("ocds-base", "RFQ/5/2026", "Portal Dept", "etenders_portal")
+    direct_bad = rel("ocds-bad-direct", "RFQ/6/2026", {"malformed": True}, "dbsa_procurement")
+    direct_good2 = rel("ocds-good-direct-2", "RFQ/7/2026", "DBSA Good 2", "dbsa_procurement")
+    logs2 = []
+    merged2 = gov_sources.merge({"etenders_portal": [portal_base],
+                                 "dbsa_procurement": [direct_bad, direct_good2]}, log=logs2.append)
+    ocids2 = {m["ocid"] for m in merged2}
+    check("direct-source side: the good sibling release still folds in despite the bad one",
+          "ocds-good-direct-2" in ocids2, ocids2)
+    check("direct-source side: the base portal release survives too",
+          "ocds-base" in ocids2, ocids2)
+    check("direct-source side: the bad release's own fold failure is logged, not raised",
+          any("folding dbsa_procurement's own" in line for line in logs2), logs2)
+
+
 def test_new_sources_are_in_buyer_family():
     # QA-Edge-Case-Findings.md, 2026-10-18 (fourteenth run): sars_procurement/
     # cidb_tenders/dbsa_procurement shipped without a BUYER_FAMILY entry.
@@ -926,6 +977,7 @@ if __name__ == "__main__":
     test_sars_reused_ref_gets_distinct_ocids_not_dropped()
     test_dbsa_reused_ref_gets_distinct_ocids_not_a_collision()
     test_merge_find_picks_newest_candidate_on_relisted_ref()
+    test_merge_isolates_one_releases_own_bad_field_both_sides()
     test_new_sources_are_in_buyer_family()
     test_merge()
     test_fold_copies_published_opening_category()
