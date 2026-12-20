@@ -296,3 +296,45 @@ describe("runClarificationWindow", () => {
     expect(dryRunRows.length).toBe(manyTasks.length);
   });
 });
+
+// Finding 603 (standing QA/robustness review): all 3 of this file's own
+// per-candidate loops (runPrintCutoff/runBriefingReminders/
+// runClarificationWindow) called companyRecipients()/claim()/
+// sendTransactionalEmail() with no try/catch - this file's own header and
+// main()'s own comment both claim "one stage's error doesn't stop the
+// other" and cite a runStage() helper that doesn't exist anywhere in this
+// file. The underlying supabase-js rpc() call can genuinely reject rather
+// than resolve to `{error}` on a real network failure (same fact every
+// sibling isolation fix this window - Findings 577/583/590/592/597/598/599
+// - relies on). Before this fix, one candidate's own recipients-lookup
+// rejecting killed the whole stage's loop, silently discarding every other
+// candidate still to iterate - not just the broken one, and not logged as
+// "skipped", just gone with one stack trace.
+describe("per-candidate isolation (Finding 603)", () => {
+  it("runPrintCutoff: one candidate's own recipients lookup throwing does not stop the next candidate's print-cutoff alert", async () => {
+    const closingDate = new Date(Date.now() + 40 * 60 * 60 * 1000).toISOString();
+    const packFor = (suffix: string) => ({
+      id: `pack-${suffix}`, tender_id: `tender-${suffix}`, company_id: `company-${suffix}`, pipeline_stage: "building",
+      submission_type: "physical_box", estimated_print_hours: 0, estimated_transit_hours: 0, dispatch_status: "not_started",
+      tenders: { id: `tender-${suffix}`, contract_no: suffix, description: suffix, closing_date: closingDate },
+    });
+    const packA = packFor("a");
+    const packB = packFor("b");
+    let claimedForB = false;
+    const rpc = vi.fn(async (name: string, args?: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") {
+        if (args?.p_company_id === "company-a") throw new Error("simulated network failure for company-a");
+        return { data: [{ email: "bids@reviewer-civils.co.za" }], error: null };
+      }
+      if (name === "record_operational_alert_sent") {
+        if (args?.p_company_id === "company-b") claimedForB = true;
+        return { data: true, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => makeBuilder(table === "tender_packs" ? [packA, packB] : []));
+    const supabase = { rpc, from } as never;
+    await expect(runPrintCutoff(supabase, "https://app.example", baseOpts, [])).resolves.toBeDefined();
+    expect(claimedForB).toBe(true);
+  });
+});
