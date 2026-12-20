@@ -331,10 +331,26 @@ def _fold(hit, r, name):
              "base_source": hit["source"], "base_value": hit["closing_date"]})
 
 
-def _index(rels):
+def _index(rels, log=print):
+    """{ref_key: [release,...]} for every release that can be keyed at all.
+
+    One release's own ref_keys() raising (a malformed field from any direct
+    source, or the portal/OCDS base list itself) is logged and skipped, never
+    fatal - the same "one bad row never stops the whole run" discipline
+    fetch_all()'s per-source loop already uses one level up. Before this, the
+    call below ran straight inside this loop with no guard: one release's own
+    bad field (confirmed live: a non-string buyer value) raised uncaught,
+    crashing this ENTIRE call - merge() calls this on the full base list
+    before any direct source gets a chance to fold in, so one bad release
+    lost every other source's already-fetched releases for that run too."""
     idx = {}
     for r in rels:
-        for k in ref_keys(r):
+        try:
+            keys = ref_keys(r)
+        except Exception as e:
+            log(f"  WARNING: gov_sources._index(): ref_keys() failed for {r.get('ocid') or r.get('contract_number')!r}: {e}")
+            continue
+        for k in keys:
             idx.setdefault(k, []).append(r)
     return idx
 
@@ -403,7 +419,7 @@ def _find(idx, r, family):
     return max(cands, key=lambda m: (m.get("published_date") or "", m.get("ocid") or ""))
 
 
-def merge(by_source, portal_closed=None):
+def merge(by_source, portal_closed=None, log=print):
     """{source: [release]} -> one list, one release per tender (see module
     docstring). The portal (or the OCDS fallback) is the base; direct sources
     fold into it. portal_closed: recent rows of the portal's Closed tab - an
@@ -411,47 +427,58 @@ def merge(by_source, portal_closed=None):
     portal kept the original closing date; the buyer's site moved it)."""
     base_name = "etenders_portal" if by_source.get("etenders_portal") else "etenders_ocds"
     merged = [dict(r, listing_sources=list(r["listing_sources"])) for r in by_source.get(base_name) or []]
-    idx = _index(merged)
-    closed_idx = _index(portal_closed or [])
+    idx = _index(merged, log=log)
+    closed_idx = _index(portal_closed or [], log=log)
     for name, rels in by_source.items():
         if name in ("etenders_portal", "etenders_ocds"):
             continue
         family = BUYER_FAMILY.get(name)
         for r in rels:
-            hit = _find(idx, r, family)
-            if hit is None and not r["is_closed"]:
-                closed = _find(closed_idx, r, family)
-                if closed is not None:
-                    # The buyer's own site says it is still open: that wins for
-                    # Discovery (status, closing date), the portal's ocid stays the identity.
-                    hit = dict(closed, listing_sources=list(closed["listing_sources"]),
-                               status="advertised", closing_date=r["closing_date"], is_closed=False)
-                    hit.setdefault("source_disagreements", []).append(
-                        {"field": "status", "source": name, "value": "advertised",
-                         "base_source": closed["source"], "base_value": "closed",
-                         "base_closing_date": closed["closing_date"]})
-                    merged.append(hit)
-                    for k in ref_keys(hit):
-                        idx.setdefault(k, []).append(hit)
-                    # Same fold as the ordinary hit==found case below (listing_sources,
-                    # documents, direct_documents, and - Finding 244 - the
-                    # briefing/province/tender_type/description/scm_reference/
-                    # published_date/opening_date/procurement_category field
-                    # copy) - this branch used to duplicate only the first two
-                    # by hand and skip the field-copy entirely, so a closed-
-                    # portal-row fold never picked up a null field from the
-                    # direct site either. hit["closing_date"] already equals
-                    # r["closing_date"] (set two lines up), so _fold()'s own
-                    # closing_date-disagreement check is a no-op here, not a
-                    # duplicate of the status disagreement just recorded above.
-                    _fold(hit, r, name)
+            # One release's own fold raising (a malformed field this
+            # specific source/release combination produced, matching the
+            # same class of bug _index() above already isolates for the
+            # base list) is logged and skipped, never fatal - without this,
+            # it crashed this entire per-source loop, losing every other
+            # already-folded release from EVERY source for that run, not
+            # just the one bad release.
+            try:
+                hit = _find(idx, r, family)
+                if hit is None and not r["is_closed"]:
+                    closed = _find(closed_idx, r, family)
+                    if closed is not None:
+                        # The buyer's own site says it is still open: that wins for
+                        # Discovery (status, closing date), the portal's ocid stays the identity.
+                        hit = dict(closed, listing_sources=list(closed["listing_sources"]),
+                                   status="advertised", closing_date=r["closing_date"], is_closed=False)
+                        hit.setdefault("source_disagreements", []).append(
+                            {"field": "status", "source": name, "value": "advertised",
+                             "base_source": closed["source"], "base_value": "closed",
+                             "base_closing_date": closed["closing_date"]})
+                        merged.append(hit)
+                        for k in ref_keys(hit):
+                            idx.setdefault(k, []).append(hit)
+                        # Same fold as the ordinary hit==found case below (listing_sources,
+                        # documents, direct_documents, and - Finding 244 - the
+                        # briefing/province/tender_type/description/scm_reference/
+                        # published_date/opening_date/procurement_category field
+                        # copy) - this branch used to duplicate only the first two
+                        # by hand and skip the field-copy entirely, so a closed-
+                        # portal-row fold never picked up a null field from the
+                        # direct site either. hit["closing_date"] already equals
+                        # r["closing_date"] (set two lines up), so _fold()'s own
+                        # closing_date-disagreement check is a no-op here, not a
+                        # duplicate of the status disagreement just recorded above.
+                        _fold(hit, r, name)
+                        continue
+                if hit is None:
+                    merged.append(dict(r))
+                    for k in ref_keys(r):
+                        idx.setdefault(k, []).append(merged[-1])
                     continue
-            if hit is None:
-                merged.append(dict(r))
-                for k in ref_keys(r):
-                    idx.setdefault(k, []).append(merged[-1])
-                continue
-            _fold(hit, r, name)
+                _fold(hit, r, name)
+            except Exception as e:
+                log(f"  WARNING: gov_sources.merge(): folding {name}'s own "
+                    f"{r.get('ocid') or r.get('contract_number')!r} failed: {e}")
     return merged
 
 
@@ -506,7 +533,7 @@ def fetch_all(sources=ALL_SOURCES, with_documents=True, log=print):
             portal_closed = etenders_portal.fetch_releases("closed", limit=PORTAL_CLOSED_LOOKBACK, log=log)
         except Exception as e:
             errors["etenders_portal_closed"] = str(e)
-    merged = merge(by_source, portal_closed)
+    merged = merge(by_source, portal_closed, log=log)
     attach_scope_enrichment(merged, log=log)
     cov = coverage(by_source, merged)
     cov["errors"] = errors
