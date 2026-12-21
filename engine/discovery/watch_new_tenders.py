@@ -211,7 +211,24 @@ def save_seen_db(client, seen, loaded, companies):
     is new, or whose verdict / profile fingerprint changed (a re-score after a
     profile change or an ERROR retry - updated in place, first_seen kept).
     Only database companies (with a company_id) - a --profile file company
-    has no row to key on. Returns rows written."""
+    has no row to key on. Returns rows written.
+
+    QA pass (discovery rotation, 15th lap, Finding 610): each chunk's own
+    upsert used to run with no try/except, raising straight out of this
+    function on a transient failure. That is worse than an ordinary lost
+    write: an EARLIER chunk's rows, already durably committed before the
+    bad chunk, mark those releases "seen" - but main() never reaches
+    seed_supabase_opportunities.seed() (the actual /discovery write) when
+    this function raises, since it's called before that step. Those
+    already-report-worthy releases are then permanently skipped on every
+    later run too (load_seen_db() sees the same stored verdict/fingerprint
+    and never re-scores them) - silently losing a real, already-scored
+    report-worthy tender for a real company, not just failing to save one.
+    Now each chunk is isolated: a failed chunk's own rows are simply not
+    marked seen (so they're correctly retried next run), one alert per run
+    names every failed chunk, and every OTHER chunk's rows - and this run's
+    own reporting/seeding of ALL scored releases, chunk-write outcome
+    aside - proceed exactly as before."""
     by_key = {c["key"]: c for c in companies if c.get("company_id")}
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     rows = []
@@ -227,10 +244,25 @@ def save_seen_db(client, seen, loaded, companies):
                          "contract_number": e.get("contract_number"), "title": e.get("title"),
                          "verdict": verdict or "ERROR", "profile_fingerprint": fp,
                          "first_seen": e.get("first_seen"), "scored_at": now})
+    written, failures = [], []
     for chunk in _chunks(rows):
-        client.upsert(SEEN_TABLE, chunk, "company_id,release_key")
-    loaded.update({(r["release_key"], r["company_id"]): (r["verdict"], r["profile_fingerprint"]) for r in rows})
-    return len(rows)
+        try:
+            client.upsert(SEEN_TABLE, chunk, "company_id,release_key")
+        except Exception as e:
+            failures.append((len(chunk), e))
+            continue
+        written.extend(chunk)
+    if failures:
+        total_failed = sum(n for n, _ in failures)
+        detail = "; ".join(f"{type(e).__name__}: {e}" for _, e in failures)
+        system_alerts.record(
+            "discovery",
+            f"{len(failures)} chunk(s) ({total_failed} row(s)) failed writing to {SEEN_TABLE} this run - "
+            "those releases will be correctly re-scored next run, not lost, but this run's own seed/report "
+            f"step still proceeds for everything else: {detail}",
+            "error")
+    loaded.update({(r["release_key"], r["company_id"]): (r["verdict"], r["profile_fingerprint"]) for r in written})
+    return len(written)
 
 
 # Listing facts a direct reader / the eTenders portal carries (gov_sources.py,
