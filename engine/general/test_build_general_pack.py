@@ -12,6 +12,7 @@ Run: python3 engine/general/test_build_general_pack.py
 """
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -161,6 +162,74 @@ def test_buyer_form_note_with_nothing_missing_has_no_extra_clause():
     check("the static by-hand promise is still there", "offered price" in note, note)
 
 
+def test_to_pdf_survives_a_failed_office_conversion_copy():
+    print("Finding 612: to_pdf()'s OFFICE_EXT branch had no guard around "
+          "shutil.copy()/convert_with_soffice() - a disk-full or permission "
+          "error converting ONE vault document (any .doc/.docx/.odt/.rtf "
+          "file, reachable from every section of build_general_pack()) "
+          "crashed the whole pack build, losing every other already-built "
+          "section, not just that one document")
+    tmp = tempfile.mkdtemp()
+    src = os.path.join(tmp, "fake.docx")
+    with open(src, "wb") as f:
+        f.write(b"not a real docx, but the extension is what to_pdf() dispatches on")
+    work_dir = os.path.join(tmp, "work")
+
+    import shutil as shutil_mod
+    real_copy = shutil_mod.copy
+
+    def raising_copy(a, b):
+        raise OSError(28, "No space left on device")
+
+    shutil_mod.copy = raising_copy
+    try:
+        result, reason = pack.to_pdf(src, work_dir)
+    finally:
+        shutil_mod.copy = real_copy
+    check("to_pdf() returns a (None, reason) pair instead of raising", result is None and reason is not None)
+    check("the reason names the real failure, not a generic string", reason and "OSError" in reason, reason)
+
+
+def test_to_pdf_survives_soffice_itself_raising():
+    print("Finding 612: the same guard also covers req.convert_with_soffice() "
+          "itself raising (not just the copy before it) - soffice.run()'s own "
+          "FileNotFoundError/TimeoutExpired are already caught inside "
+          "convert_with_soffice(), but nothing stopped some OTHER exception "
+          "escaping this call site specifically")
+    tmp = tempfile.mkdtemp()
+    src = os.path.join(tmp, "fake.docx")
+    with open(src, "wb") as f:
+        f.write(b"placeholder")
+    work_dir = os.path.join(tmp, "work")
+
+    def raising_convert(*a, **k):
+        raise RuntimeError("simulated unexpected soffice failure")
+
+    real_convert = req.convert_with_soffice
+    req.convert_with_soffice = raising_convert
+    try:
+        result, reason = pack.to_pdf(src, work_dir)
+    finally:
+        req.convert_with_soffice = real_convert
+    check("to_pdf() returns a (None, reason) pair instead of raising", result is None and reason is not None)
+    check("the reason names the real failure", reason and "RuntimeError" in reason, reason)
+
+
+def test_to_pdf_still_converts_a_real_docx_normally():
+    print("Finding 612: the new try/except must not change the real, "
+          "already-working conversion path for a genuinely convertible file")
+    tmp = tempfile.mkdtemp()
+    src = os.path.join(tmp, "real.docx")
+    import docx
+    d = docx.Document()
+    d.add_paragraph("A real paragraph of text.")
+    d.save(src)
+    work_dir = os.path.join(tmp, "work")
+    result, reason = pack.to_pdf(src, work_dir)
+    check("a genuinely convertible .docx still converts", result is not None and reason is None, reason)
+    check("the result is a real PDF file on disk", result and os.path.exists(result))
+
+
 def main():
     test_flags_the_real_misfiled_coid_case()
     test_passes_a_correctly_named_document_for_its_own_slot()
@@ -171,6 +240,9 @@ def main():
     test_still_to_write_includes_a_genuinely_missing_field_with_no_value_on_file()
     test_buyer_form_note_includes_a_genuinely_missing_field_with_no_value_on_file()
     test_buyer_form_note_with_nothing_missing_has_no_extra_clause()
+    test_to_pdf_survives_a_failed_office_conversion_copy()
+    test_to_pdf_survives_soffice_itself_raising()
+    test_to_pdf_still_converts_a_real_docx_normally()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

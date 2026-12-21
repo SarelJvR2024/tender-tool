@@ -176,9 +176,12 @@ def to_pdf(path, work_dir):
             return None, f"image could not be converted ({type(e).__name__})"
     if ext in OFFICE_EXT:
         local = os.path.join(work_dir, os.path.basename(path))
-        if os.path.abspath(local) != os.path.abspath(path):
-            shutil.copy(path, local)
-        pdf = req.convert_with_soffice(local, "pdf", work_dir)
+        try:
+            if os.path.abspath(local) != os.path.abspath(path):
+                shutil.copy(path, local)
+            pdf = req.convert_with_soffice(local, "pdf", work_dir)
+        except Exception as e:
+            return None, f"Word file could not be converted to PDF ({type(e).__name__})"
         return (pdf, None) if pdf else (None, "Word file could not be converted to PDF")
     return None, f"unsupported file type '{ext}'"
 
