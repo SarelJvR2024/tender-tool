@@ -473,13 +473,43 @@ def process_job(url, key, job, out_dir):
             storage_upload(url, key, "cv-documents", storage_path_pdf, pdf_local, "application/pdf")
             uploaded_paths.append(storage_path_pdf)
 
-        supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}", {
+        # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): this write
+        # used to have no status filter at all, unlike claim_job()'s own claiming
+        # PATCH (status=eq.requested) and fail_stale_jobs()'s own mark-failed PATCH
+        # (status=eq.generating) - both of which only ever act while the row is
+        # still in the exact state they expect. A job that legitimately runs past
+        # STALE_AFTER_MINUTES while this worker is still alive (not crashed - just
+        # slow, e.g. this exact file's own run() docstring and pack/general's
+        # sibling fix both note overlapping/concurrent invocations are a
+        # documented, expected real-world shape for this table) can have its row
+        # flipped to 'failed' by a DIFFERENT invocation's fail_stale_jobs() sweep
+        # while this one is still working - and this write then silently
+        # overwrote that 'failed' status back to 'ready' with no filter at all,
+        # discarding the stale-reclaim alert and the real error_message it wrote,
+        # even though a human may have already acted on "failed" (e.g. requesting
+        # the CV again, which would then build it a second time). Conditioning
+        # this write the same way the claim and the stale-sweep already are means
+        # it only succeeds while the row is still genuinely ours; an empty result
+        # means something else already changed it, which is itself alert-worthy
+        # rather than silently discarded.
+        updated = supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}&status=eq.generating", {
             "status": "ready",
             "storage_path_docx": storage_path_docx,
             "storage_path_pdf": storage_path_pdf,
             "completed_at": _now_iso(),
         })
-        print(f"[ready] {job['id']} ({job['format']}/{job['detail']}) -> {storage_path_docx}")
+        if not updated:
+            system_alerts.record("cv", f"Generated CV {job['id']}'s files were uploaded "
+                                       f"({storage_path_docx}) but its row was no longer 'generating' when this "
+                                       "worker finished - most likely a stale-reclaim sweep already marked it "
+                                       "failed while this worker was still working. The real output exists in "
+                                       "Storage but was not linked to the row - check it by hand.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "person_id": job.get("person_id"),
+                                          "storage_path_docx": storage_path_docx, "storage_path_pdf": storage_path_pdf})
+            print(f"[orphaned] {job['id']}: files uploaded but the row was no longer 'generating' - alerted")
+        else:
+            print(f"[ready] {job['id']} ({job['format']}/{job['detail']}) -> {storage_path_docx}")
     except Exception as e:
         # Finding 396 (standing solution-architect review, 2026-11-11): clean
         # up whatever got as far as Storage before this failure - the PDF

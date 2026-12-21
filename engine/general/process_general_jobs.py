@@ -964,16 +964,57 @@ def process_job(client, job, work_root, fetch=None):
                             {"status": "generating", "started_at": _now()})
     if not claimed:
         return False  # another worker took it
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): both "ready"
+    # writes below used to have no status filter at all, unlike the claim just
+    # above (status: "requested") and fail_stale_jobs()'s own mark-failed write
+    # (status: "generating") - both of which only ever act while the row is
+    # still in the exact state they expect. A job that legitimately runs past
+    # STALE_AFTER_MINUTES while this worker is still alive (not crashed - just
+    # slow) can have its row flipped to 'failed' by a DIFFERENT invocation's
+    # fail_stale_jobs() sweep while this one is still working (this file's own
+    # sibling, process_pack_jobs.py, documents a hosted worker and a hand-run
+    # --once overlapping on this same shared table as expected) - and these
+    # writes then silently overwrote that 'failed' status back to 'ready' with
+    # no filter at all, discarding the stale-reclaim alert and its real
+    # error_message, even though a human may have already acted on "failed"
+    # (e.g. requesting it again, which would then build it a second time).
+    # Conditioning both writes the same way the claim already is means they
+    # only succeed while the row is still genuinely ours; an empty result means
+    # something else already changed it, which is itself alert-worthy, not
+    # silently discarded.
     try:
         if job["kind"] == "extract_requirements":
             summary = run_extraction(client, job, work_root, fetch)
-            client.update(JOBS_TABLE, {"id": job["id"]}, {"status": "ready", "completed_at": _now()})
-            print(f"[ready] extract {job['id']}: {summary}")
+            updated = client.update(JOBS_TABLE, {"id": job["id"], "status": "generating"},
+                                    {"status": "ready", "completed_at": _now()})
+            if not updated:
+                system_alerts.record("general", f"Requirement extraction {job['id']} finished ({summary}) but its "
+                                                f"row was no longer 'generating' - most likely a stale-reclaim "
+                                                "sweep already marked it failed while this worker was still "
+                                                "working. Check it by hand.", "error",
+                                     context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                              "tender_id": job.get("tender_id")})
+                print(f"[orphaned] extract {job['id']}: finished but the row was no longer 'generating' - alerted")
+            else:
+                print(f"[ready] extract {job['id']}: {summary}")
         elif job["kind"] == "generate_pack":
             result = run_pack(client, job, work_root, fetch)
-            client.update(JOBS_TABLE, {"id": job["id"]}, {"status": "ready", "completed_at": _now(), **result})
-            print(f"[ready] pack {job['id']}: {result['page_count']} pages -> {result['storage_path_pdf']}")
-            send_pack_ready_email(client, job, result["page_count"], APP_URL)
+            updated = client.update(JOBS_TABLE, {"id": job["id"], "status": "generating"},
+                                    {"status": "ready", "completed_at": _now(), **result})
+            if not updated:
+                system_alerts.record("general", f"General pack {job['id']}'s PDF was built and uploaded "
+                                                f"({result.get('storage_path_pdf')}) but its row was no longer "
+                                                "'generating' - most likely a stale-reclaim sweep already marked "
+                                                "it failed while this worker was still working. The real output "
+                                                "exists in Storage but was not linked to the row - check it by "
+                                                "hand.", "error",
+                                     context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                              "tender_id": job.get("tender_id"),
+                                              "storage_path_pdf": result.get("storage_path_pdf")})
+                print(f"[orphaned] pack {job['id']}: built but the row was no longer 'generating' - alerted")
+            else:
+                print(f"[ready] pack {job['id']}: {result['page_count']} pages -> {result['storage_path_pdf']}")
+                send_pack_ready_email(client, job, result["page_count"], APP_URL)
         else:
             raise RuntimeError(f"unknown job kind {job['kind']}")
     except Exception as e:

@@ -483,6 +483,58 @@ def test_process_upload_happy_path_writes_classified_with_every_result_field():
               and results[0]["warnings"] == ["a warning"], results[0])
 
 
+def test_process_upload_does_not_resurrect_a_stale_reclaimed_upload_to_classified():
+    print("process_upload(): an upload whose row a concurrent stale-reclaim sweep already "
+          "marked 'classification_failed' is not silently flipped back to 'classified' by "
+          "this worker's own completion write")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'classified' PATCH had no status filter at all (unlike
+    # claim_upload()'s own claiming PATCH, status=eq.classification_requested,
+    # and the stale-reclaim sweep's own self-heal/mark-failed PATCHes, both
+    # status=eq.classifying). A classification that legitimately runs past
+    # STALE_AFTER_MINUTES while this worker is still alive (not crashed -
+    # just slow) can have its row flipped to 'classification_failed' by a
+    # DIFFERENT invocation's stale-reclaim sweep while this one is still
+    # working - and this write then silently overwrote that failed status
+    # back to 'classified' with no filter at all, discarding the alert and
+    # its real classification_error.
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
+                 "status": "classification_requested"}])
+
+    def fake_extract(*a, **k):
+        # Models a concurrent stale-reclaim sweep flipping this exact row to
+        # 'classification_failed' while this worker was still mid-extraction.
+        db.tables["onboarding_uploads"][0]["status"] = "classification_failed"
+        return (
+            {"document_kind": "cidb_certificate", "document_kind_reason": "heading match", "fields": {"grade": "7CE"}},
+            ["a warning"],
+            {"text_method": "native", "source_pages": 2, "source_text_chars": 400, "model": "claude-x", "usage": {}},
+        )
+
+    alerts = []
+    original_db, original_download, original_extract, original_record = (
+        poj.supabase_request, poj.storage_download, cd.extract_from_file, poj.system_alerts.record)
+    poj.supabase_request = db
+    poj.storage_download = lambda *a, **k: None
+    cd.extract_from_file = fake_extract
+    poj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = poj.process_upload("url", "key", db.tables["onboarding_uploads"][0], client_factory=lambda: object())
+    finally:
+        (poj.supabase_request, poj.storage_download, cd.extract_from_file, poj.system_alerts.record) = (
+            original_db, original_download, original_extract, original_record)
+
+    check("process_upload still returns True (handled, not a crash)", result is True)
+    row = db.tables["onboarding_uploads"][0]
+    check("the row stays 'classification_failed', not silently resurrected to 'classified'",
+          row["status"] == "classification_failed", row)
+    check("exactly one alert was recorded for the orphaned result", len(alerts) == 1, alerts)
+    if alerts:
+        args, kw = alerts[0]
+        check("the alert is 'error' severity", args[2] == "error", args)
+        check("the alert names the orphaned upload", kw.get("context", {}).get("onboarding_upload_id") == "u1", kw)
+
+
 def test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly():
     """Both 'not this upload's fault' exceptions release the row back to
     classification_requested - but SetupError re-raises (a missing API key
@@ -629,6 +681,7 @@ def main():
     test_fail_stale_uploads_survives_a_mark_failed_write_failure()
     test_safe_update_alert_carries_company_id()
     test_process_upload_happy_path_writes_classified_with_every_result_field()
+    test_process_upload_does_not_resurrect_a_stale_reclaimed_upload_to_classified()
     test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly()
     test_process_upload_classification_failed_marks_the_row_failed_without_raising()
     test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails()

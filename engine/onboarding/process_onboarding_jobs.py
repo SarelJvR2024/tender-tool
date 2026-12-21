@@ -252,8 +252,39 @@ def process_upload(url, key, upload, client_factory=cd.default_llm_client):
             "text_method": info["text_method"], "source_pages": info["source_pages"],
             "source_text_chars": info["source_text_chars"], "model": info.get("model"), "usage": info.get("usage"),
         })
-        supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{upload['id']}", {
+        # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): this write
+        # used to have no status filter at all, unlike claim_upload()'s own
+        # claiming PATCH (status=eq.classification_requested) and the stale-
+        # reclaim sweep's own self-heal/mark-failed PATCHes just above in this
+        # file (both status=eq.classifying). A classification that legitimately
+        # runs past STALE_AFTER_MINUTES while this worker is still alive (not
+        # crashed - just slow, e.g. a large scanned document needing real OCR
+        # time) can have its row flipped to 'classification_failed' by a
+        # DIFFERENT invocation's stale-reclaim sweep while this one is still
+        # working - and this write then silently overwrote that failed status
+        # back to 'classified' with no filter at all, discarding the alert and
+        # its real classification_error, even though a human may have already
+        # acted on the failure (e.g. uploading the document again, which would
+        # then classify it a second time). Conditioning this write the same way
+        # the claim already is means it only succeeds while the row is still
+        # genuinely ours; an empty result means something else already changed
+        # it, which is itself alert-worthy, not silently discarded.
+        updated = supabase_request(url, key, "PATCH",
+                                   f"onboarding_uploads?id=eq.{upload['id']}&status=eq.classifying", {
             "status": "classified", "classification_completed_at": _now_iso(), "classification_error": None})
+        if not updated:
+            system_alerts.record("onboarding_scan", f"Onboarding upload {upload['id']} was classified "
+                                                     f"({proposal['document_kind']}) and its result was written, "
+                                                     "but the upload row was no longer 'classifying' when this "
+                                                     "worker finished - most likely a stale-reclaim sweep already "
+                                                     "marked it failed while this worker was still working. The "
+                                                     "real result exists in onboarding_document_results but the "
+                                                     "upload row was not linked to it - check it by hand.", "error",
+                                 context={"onboarding_upload_id": upload["id"], "company_id": upload.get("company_id"),
+                                          "document_kind": proposal["document_kind"]})
+            print(f"[orphaned] onboarding_upload {upload['id']}: classified but the row was no longer "
+                  "'classifying' - alerted")
+            return True
         print(f"[classified] onboarding_upload {upload['id']}: {proposal['document_kind']} "
               f"({len(proposal['fields'])} field(s), {len(warnings)} warning(s))")
         return True

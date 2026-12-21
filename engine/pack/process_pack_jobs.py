@@ -877,19 +877,49 @@ def process_job(client, job, work_root, keep=False):
                                                      **{k: e[k] for k in ("field_key", "status", "value", "reason", "source")}}
                                                     for e in seen.values()], "tender_pack_id,field_key")
 
-        client.update("pack_generation_jobs", {"id": job["id"]}, {
+        # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): this write
+        # used to have no status filter at all, unlike this file's own claim just
+        # above (status: "requested") and fail_stale_jobs()'s own mark-failed write
+        # (status: "generating") - both of which only ever act while the row is
+        # still in the exact state they expect. A job that legitimately runs past
+        # STALE_AFTER_MINUTES while this worker is still alive (not crashed - just
+        # slow) can have its row flipped to 'failed' by a DIFFERENT invocation's
+        # fail_stale_jobs() sweep while this one is still working (this file's own
+        # sync_tender_requirements() docstring already notes a hosted worker and a
+        # hand-run --once CAN overlap on this exact table) - and this write then
+        # silently overwrote that 'failed' status back to 'ready' with no filter at
+        # all, discarding the stale-reclaim alert and its real error_message, even
+        # though a human may have already acted on "failed" (e.g. requesting the
+        # pack again, which would then build it a second time). Conditioning this
+        # write the same way the claim already is means it only succeeds while the
+        # row is still genuinely ours; an empty result means something else
+        # already changed it, which is itself alert-worthy, not silently discarded.
+        updated = client.update("pack_generation_jobs", {"id": job["id"], "status": "generating"}, {
             "status": "ready", "storage_path_pdf": pdf_remote, "output_files": uploaded,
             "page_count": manifest["page_count"], "manifest": manifest, "completed_at": _ts(),
         })
-        print(f"[ready] {job['id']}: {manifest['page_count']} pages, {len(manifest['sections'])} sections, "
-              f"{len(manifest['omitted'])} not included -> {pdf_remote}; Envelope 2: "
-              f"{manifest['financial']['page_count']} pages -> {uploaded.get('financial_pdf')}")
-        # Finding, standing review 2026-11-06: this SANRAL bridge never sent
-        # the "Bid Pack Compilation Complete" email (B12) its general-family
-        # sibling (process_general_jobs.py) has sent since 2026-10-27 - same
-        # pack_generation_jobs table, same 'ready' transition, same function.
-        # Best-effort: send_pack_ready_email() never raises on its own.
-        send_pack_ready_email(client, job, manifest["page_count"], APP_URL)
+        if not updated:
+            system_alerts.record("pack", f"SANRAL pack {job['id']}'s PDF was built and uploaded ({pdf_remote}) "
+                                         "but its row was no longer 'generating' when this worker finished - "
+                                         "most likely a stale-reclaim sweep already marked it failed while this "
+                                         "worker was still working. The real output exists in Storage but was "
+                                         "not linked to the row - check it by hand.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id"), "storage_path_pdf": pdf_remote})
+            print(f"[orphaned] {job['id']}: pack built but the row was no longer 'generating' - alerted")
+        else:
+            print(f"[ready] {job['id']}: {manifest['page_count']} pages, {len(manifest['sections'])} sections, "
+                  f"{len(manifest['omitted'])} not included -> {pdf_remote}; Envelope 2: "
+                  f"{manifest['financial']['page_count']} pages -> {uploaded.get('financial_pdf')}")
+            # Finding, standing review 2026-11-06: this SANRAL bridge never sent
+            # the "Bid Pack Compilation Complete" email (B12) its general-family
+            # sibling (process_general_jobs.py) has sent since 2026-10-27 - same
+            # pack_generation_jobs table, same 'ready' transition, same function.
+            # Best-effort: send_pack_ready_email() never raises on its own.
+            # Gated on `updated` (Finding 607, above): never tell the customer
+            # their pack is ready when the row itself could not be confirmed
+            # ready.
+            send_pack_ready_email(client, job, manifest["page_count"], APP_URL)
         return manifest
     except Exception as e:
         msg = f"{type(e).__name__}: {e}" if not isinstance(e, ValueError) else str(e)

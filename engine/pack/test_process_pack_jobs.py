@@ -507,6 +507,71 @@ def test_process_job_cleans_up_storage_when_a_later_upload_fails():
           (client.uploads, client.removed))
 
 
+def test_process_job_does_not_resurrect_a_stale_reclaimed_job_to_ready():
+    print("process_job(): a SANRAL pack job whose row a concurrent stale-reclaim sweep "
+          "already marked 'failed' is not silently flipped back to 'ready' by this worker's "
+          "own completion write, and the ready-pack email is not sent either")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'ready' update had no status filter at all (unlike the
+    # claim just above it, status: "requested") - so if a DIFFERENT
+    # invocation's fail_stale_jobs() sweep marked this exact row 'failed'
+    # while THIS worker was still legitimately working on it (a job running
+    # past STALE_AFTER_MINUTES while still alive, not crashed), this write
+    # silently overwrote 'failed' back to 'ready' with no alert, discarding
+    # the real error_message, masking that the row had already been acted on,
+    # and (before this fix) still sent the "pack ready" email regardless.
+    work_root = tempfile.mkdtemp(prefix="test_pack_reclaim_race_work_root_")
+    job = {"id": "job-reclaimed", "status": "requested", "engine": "sanral",
+           "company_id": "co-a", "tender_id": "t-a", "tender_pack_id": "pack-xyz"}
+    client = FakeClient([dict(job)])
+
+    def fake_gather(client, job, work):
+        return {}
+
+    def fake_build_submission_pack(work_dir, **kwargs):
+        os.makedirs(work_dir, exist_ok=True)
+        pdf_path = os.path.join(work_dir, "submission_pack.pdf")
+        fin_path = os.path.join(work_dir, "financial.pdf")
+        open(pdf_path, "wb").close()
+        open(fin_path, "wb").close()
+        # Models a concurrent fail_stale_jobs() sweep flipping this exact row
+        # to 'failed' while this worker was still mid-build - directly,
+        # bypassing this FakeClient's own update(), the same way a SEPARATE
+        # process's own Supabase write would reach the real row out from
+        # under this one.
+        client.rows[0]["status"] = "failed"
+        return pdf_path, {
+            "page_count": 42, "sections": ["s1"], "omitted": [],
+            "financial": {"page_count": 5},
+            "outputs": {"pdf": pdf_path, "financial_pdf": fin_path},
+        }
+
+    sent, alerts = [], []
+    real_gather, real_build, real_verify, real_send, real_record = (
+        ppj.gather, ppj.build_submission_pack, ppj.verify_pack, ppj.send_pack_ready_email, ppj.system_alerts.record)
+    ppj.gather = fake_gather
+    ppj.build_submission_pack = fake_build_submission_pack
+    ppj.verify_pack = lambda pdf, manifest: []
+    ppj.send_pack_ready_email = lambda client, job, page_count, app_url: sent.append(job)
+    ppj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = ppj.process_job(client, job, work_root, keep=True)
+    finally:
+        ppj.gather, ppj.build_submission_pack, ppj.verify_pack, ppj.send_pack_ready_email, ppj.system_alerts.record = (
+            real_gather, real_build, real_verify, real_send, real_record)
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    check("process_job() returns the manifest (handled, not a crash)", result is not None, result)
+    check("the row stays 'failed', not silently resurrected to 'ready'",
+          client.rows[0]["status"] == "failed", client.rows[0])
+    check("the ready-pack email was never sent for an orphaned result", len(sent) == 0, sent)
+    check("exactly one alert was recorded for the orphaned pack", len(alerts) == 1, alerts)
+    if alerts:
+        args, kw = alerts[0]
+        check("the alert is 'error' severity", args[2] == "error", args)
+        check("the alert names the orphaned job", kw.get("context", {}).get("job_id") == "job-reclaimed", kw)
+
+
 def test_suggested_person_label_flags_a_real_override_even_when_unresolved():
     print("Finding 167: _suggested_person_label() must still flag a real AI-suggestion "
           "override even when the suggested person's own row was never fetched into this "
@@ -825,6 +890,7 @@ def main():
     test_process_job_writes_field_provenance_to_the_db_on_success()
     test_process_job_skips_the_field_provenance_upsert_when_the_file_is_absent()
     test_process_job_cleans_up_storage_when_a_later_upload_fails()
+    test_process_job_does_not_resurrect_a_stale_reclaimed_job_to_ready()
     test_suggested_person_label_flags_a_real_override_even_when_unresolved()
     test_could_not_mark_a_failed_pack_job_as_failed_alert_carries_company_id()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
