@@ -47,12 +47,149 @@
 //
 // Run: node --experimental-strip-types scripts/send-corrigendum-alerts.ts
 // Needs: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, RESEND_API_KEY
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@supabase/supabase-js";
 import { corrigendumAlertEmail } from "../lib/emailTemplatesTier1.ts";
 import { sendTransactionalEmail } from "../lib/resendEmail.ts";
 import { criticalBidRecipients } from "../lib/notificationRecipients.ts";
 import { changesForDoc, isCorrigendumCandidate, type WatchedDocRow } from "../lib/corrigendumAlerts.ts";
 import { parseSenderCliArgs, printDryRunTable, testIdempotencyKey, type DryRunRow } from "../lib/senderCliArgs.ts";
+
+type SupabaseService = SupabaseClient;
+
+export type CorrigendumCandidateRow = {
+  company_id: string;
+  watched_document_id: string;
+  tender_id: string;
+  pipeline_stage: string | null;
+  created_at: string;
+};
+
+/**
+ * Sends (or dry-run-lists) every corrigendum/addendum candidate's alert,
+ * each independently isolated.
+ *
+ * Finding 609 (standing solution-architect review, notify rotation): before
+ * this fix, this loop's own body (3 sequential reads, criticalBidRecipients(),
+ * claim_notification, sendTransactionalEmail, record_notification_sent) had
+ * no try/catch at all - the identical "batch non-isolation" bug class
+ * already closed elsewhere this window (Findings 521, 577, 581-586, 588,
+ * 590, 592, 597, 598, 599, 603), left unclaimed on this specific sibling
+ * (flagged but not fixed by Finding 590's own original sweep, and again by
+ * Finding 603's own forward note after closing send-operational-alerts.ts).
+ * The underlying supabase-js query/rpc() call can genuinely reject rather
+ * than resolve to `{error}` on a real network failure - the same
+ * established fact every sibling fix this window relies on. Before this
+ * fix, one row's own tenders/tender_watched_documents/companies read (or
+ * any later call in the loop) throwing crashed straight out of main()'s
+ * loop, silently discarding every other candidate's own corrigendum alert
+ * that run - not just the broken one.
+ */
+export async function processCorrigendumCandidates(
+  supabase: SupabaseService,
+  candidates: CorrigendumCandidateRow[],
+  appUrl: string,
+  opts: { dryRun: boolean; testRecipient: string | null },
+): Promise<{ dryRunRows: DryRunRow[]; sent: number; skippedAlreadySent: number; skippedNoRecipients: number }> {
+  const dryRunRows: DryRunRow[] = [];
+  let sent = 0;
+  let skippedAlreadySent = 0;
+  let skippedNoRecipients = 0;
+
+  for (const row of candidates) {
+    try {
+      const { data: doc, error: docError } = await supabase
+        .from("tender_watched_documents")
+        .select("id, kind, title, summary, changes")
+        .eq("id", row.watched_document_id)
+        .maybeSingle();
+      if (docError || !doc) {
+        console.error(`Could not read tender_watched_documents ${row.watched_document_id}`, docError);
+        continue;
+      }
+      const { data: tender, error: tenderError } = await supabase
+        .from("tenders")
+        .select("id, contract_no, description, buyer")
+        .eq("id", row.tender_id)
+        .maybeSingle();
+      if (tenderError || !tender) {
+        console.error(`Could not read tender ${row.tender_id}`, tenderError);
+        continue;
+      }
+      const { data: company } = await supabase.from("companies").select("legal_name").eq("id", row.company_id).maybeSingle();
+
+      const recipients = await criticalBidRecipients(supabase, row.company_id);
+      const companyName = company?.legal_name || "your company";
+
+      const { subject, html, text } = corrigendumAlertEmail({
+        reference: tender.contract_no || tender.id,
+        tenderTitle: tender.description,
+        buyerShortName: tender.buyer || "the buyer",
+        companyName,
+        changes: changesForDoc(doc as WatchedDocRow),
+        appUrl,
+        tenderId: tender.id,
+      });
+
+      if (opts.dryRun) {
+        dryRunRows.push({
+          companyName,
+          companyId: row.company_id,
+          recipients,
+          targetItems: tender.contract_no || tender.id,
+          subject,
+          status: recipients.length === 0 ? "Skipped (no recipients)" : "Simulated OK",
+        });
+        continue;
+      }
+
+      if (recipients.length === 0) {
+        skippedNoRecipients++;
+        continue;
+      }
+
+      const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
+      for (const email of sendTo) {
+        const realKey = `corrigendum-${row.watched_document_id}-${row.company_id}-${email}`;
+        const idempotencyKey = opts.testRecipient ? testIdempotencyKey(realKey) : realKey;
+        const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
+          p_idempotency_key: idempotencyKey,
+          p_notification_type: "corrigendum_alert",
+        });
+        if (claimError) {
+          console.error(`claim_notification failed for ${idempotencyKey}`, claimError);
+          continue;
+        }
+        if (!claimed) {
+          skippedAlreadySent++;
+          continue;
+        }
+
+        const result = await sendTransactionalEmail({ to: email, subject, html, text, from: "ops" });
+        if (result.status === "sent") sent++;
+        else console.log(`  ${result.status} -> ${email} (${tender.contract_no ?? tender.id})`);
+
+        const { error: logError } = await supabase.rpc("record_notification_sent", {
+          p_idempotency_key: idempotencyKey,
+          p_notification_type: "corrigendum_alert",
+          p_recipient_email: email,
+          p_company_id: row.company_id,
+          p_tender_id: tender.id,
+          p_subject: subject,
+          p_status: result.status,
+          p_resend_id: result.status === "sent" ? result.resendId : null,
+          p_error: result.status === "failed" ? result.error : null,
+        });
+        if (logError) console.error("record_notification_sent failed for corrigendum_alert", logError);
+      }
+    } catch (e) {
+      console.error(`corrigendum alert failed for watched_document ${row.watched_document_id}, company ${row.company_id} - skipping, other candidates still processed`, e);
+      continue;
+    }
+  }
+
+  return { dryRunRows, sent, skippedAlreadySent, skippedNoRecipients };
+}
 
 async function main() {
   const { dryRun, companyId: scopeCompanyId, testRecipient } = parseSenderCliArgs(process.argv.slice(2));
@@ -92,97 +229,12 @@ async function main() {
     return;
   }
 
-  const dryRunRows: DryRunRow[] = [];
-  let sent = 0;
-  let skippedAlreadySent = 0;
-  let skippedNoRecipients = 0;
-
-  for (const row of candidates) {
-    const { data: doc, error: docError } = await supabase
-      .from("tender_watched_documents")
-      .select("id, kind, title, summary, changes")
-      .eq("id", row.watched_document_id)
-      .maybeSingle();
-    if (docError || !doc) {
-      console.error(`Could not read tender_watched_documents ${row.watched_document_id}`, docError);
-      continue;
-    }
-    const { data: tender, error: tenderError } = await supabase
-      .from("tenders")
-      .select("id, contract_no, description, buyer")
-      .eq("id", row.tender_id)
-      .maybeSingle();
-    if (tenderError || !tender) {
-      console.error(`Could not read tender ${row.tender_id}`, tenderError);
-      continue;
-    }
-    const { data: company } = await supabase.from("companies").select("legal_name").eq("id", row.company_id).maybeSingle();
-
-    const recipients = await criticalBidRecipients(supabase, row.company_id);
-    const companyName = company?.legal_name || "your company";
-
-    const { subject, html, text } = corrigendumAlertEmail({
-      reference: tender.contract_no || tender.id,
-      tenderTitle: tender.description,
-      buyerShortName: tender.buyer || "the buyer",
-      companyName,
-      changes: changesForDoc(doc as WatchedDocRow),
-      appUrl,
-      tenderId: tender.id,
-    });
-
-    if (dryRun) {
-      dryRunRows.push({
-        companyName,
-        companyId: row.company_id,
-        recipients,
-        targetItems: tender.contract_no || tender.id,
-        subject,
-        status: recipients.length === 0 ? "Skipped (no recipients)" : "Simulated OK",
-      });
-      continue;
-    }
-
-    if (recipients.length === 0) {
-      skippedNoRecipients++;
-      continue;
-    }
-
-    const sendTo = testRecipient ? [testRecipient] : recipients;
-    for (const email of sendTo) {
-      const realKey = `corrigendum-${row.watched_document_id}-${row.company_id}-${email}`;
-      const idempotencyKey = testRecipient ? testIdempotencyKey(realKey) : realKey;
-      const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: "corrigendum_alert",
-      });
-      if (claimError) {
-        console.error(`claim_notification failed for ${idempotencyKey}`, claimError);
-        continue;
-      }
-      if (!claimed) {
-        skippedAlreadySent++;
-        continue;
-      }
-
-      const result = await sendTransactionalEmail({ to: email, subject, html, text, from: "ops" });
-      if (result.status === "sent") sent++;
-      else console.log(`  ${result.status} -> ${email} (${tender.contract_no ?? tender.id})`);
-
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: "corrigendum_alert",
-        p_recipient_email: email,
-        p_company_id: row.company_id,
-        p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: result.status,
-        p_resend_id: result.status === "sent" ? result.resendId : null,
-        p_error: result.status === "failed" ? result.error : null,
-      });
-      if (logError) console.error("record_notification_sent failed for corrigendum_alert", logError);
-    }
-  }
+  const { dryRunRows, sent, skippedAlreadySent, skippedNoRecipients } = await processCorrigendumCandidates(
+    supabase,
+    candidates,
+    appUrl,
+    { dryRun, testRecipient },
+  );
 
   if (dryRun) {
     printDryRunTable("Corrigenda / Addenda Alerts", dryRunRows);
