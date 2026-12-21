@@ -7,8 +7,9 @@
 // own filterCancelledTenders() in send-deadline-reminders.ts - reusing
 // tendersWithCancellationNotice() (lib/deadlineReminders.ts) unchanged.
 import { describe, expect, it, vi } from "vitest";
-import { filterCancelledTenders } from "./send-returnables-digest.ts";
+import { filterCancelledTenders, processReturnablesDigestCandidates } from "./send-returnables-digest.ts";
 import { POSTGREST_PAGE_SIZE } from "../lib/supabasePaging.ts";
+import { GENERAL_FAMILY } from "../lib/generalTender.ts";
 import type { ReturnablesWindowCandidate } from "../lib/returnablesDigestCandidates.ts";
 
 function candidate(overrides: Partial<ReturnablesWindowCandidate> = {}): ReturnablesWindowCandidate {
@@ -104,5 +105,86 @@ describe("filterCancelledTenders (send-returnables-digest)", () => {
     await filterCancelledTenders(supabase as never, candidates);
 
     expect(from).toHaveBeenCalledWith("tender_watched_documents");
+  });
+});
+
+// Finding 609 (standing solution-architect review, notify rotation): before
+// this fix, main()'s own per-candidate loop body had no try/catch at all -
+// the identical "batch non-isolation" bug class already closed elsewhere
+// this window (Findings 521, 577, 581-586, 588, 590, 592, 597, 598, 599,
+// 603), left unclaimed on this sibling (flagged by Finding 590's own
+// original sweep, and again by Finding 603's own forward note). One
+// candidate's own criticalBidRecipients() call rejecting (a real
+// supabase-js rpc() network failure) crashed straight out of the loop,
+// silently discarding every other tender/company pair's own "missing
+// returnable" nudge that cycle.
+describe("processReturnablesDigestCandidates (Finding 609)", () => {
+  // Minimal GENERAL_FAMILY returnable that always resolves "missing" with a
+  // null company vault - checkReturnable()'s own csd branch - just enough to
+  // make missingLabels non-empty so the loop reaches criticalBidRecipients().
+  const requiredReturnable = {
+    key: "csd_cert",
+    label: "CSD registration",
+    vault: "csd" as const,
+    conditional: null,
+    strength: "required" as const,
+    mentions: 1,
+    document: "SBD 1",
+    quote: "Proof of CSD registration",
+  };
+
+  function generalCandidate(overrides: Partial<ReturnablesWindowCandidate> = {}): ReturnablesWindowCandidate {
+    return {
+      tender: {
+        id: "tender-a",
+        contract_no: "N.007-030-2026/1F",
+        description: "Upgrade of road",
+        title: null,
+        closing_date: "2026-11-17T11:00:00+02:00",
+        family: GENERAL_FAMILY,
+        document_requirements: { returnables: [requiredReturnable] },
+        tender_packs: [],
+      },
+      companyId: "company-a",
+      businessDaysLeft: 4,
+      ...overrides,
+    };
+  }
+
+  /** Thenable, chainable .from() builder good enough for maybeSingle() and a plain awaited .eq() chain - same technique this file's own filterCancelledTenders tests already use. */
+  function makeFromBuilder(data: unknown) {
+    const builder: Record<string, unknown> = {
+      select: () => builder,
+      eq: () => builder,
+      maybeSingle: () => Promise.resolve({ data, error: null }),
+      then: (resolve: (v: { data: unknown; error: unknown }) => unknown) => Promise.resolve({ data, error: null }).then(resolve),
+    };
+    return builder;
+  }
+
+  it("one candidate's own recipients lookup throwing does not stop the next candidate's returnables nudge", async () => {
+    const claimedFor: string[] = [];
+    const rpc = vi.fn(async (name: string, params?: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") {
+        if (params?.p_company_id === "company-a") throw new Error("simulated network failure for company-a");
+        return { data: [{ email: "bids@reviewer-civils.co.za" }], error: null };
+      }
+      if (name === "claim_notification") {
+        claimedFor.push(params?.p_idempotency_key as string);
+        return { data: true, error: null };
+      }
+      if (name === "record_notification_sent") return { data: null, error: null };
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => makeFromBuilder(table === "tender_answers" ? [] : null));
+    const supabase = { rpc, from } as never;
+
+    const candidateA = generalCandidate();
+    const candidateB = generalCandidate({ tender: { ...generalCandidate().tender, id: "tender-b" }, companyId: "company-b" });
+
+    const result = await processReturnablesDigestCandidates(supabase, [candidateA, candidateB], "https://app.example");
+
+    expect(result.sent).toBe(1);
+    expect(claimedFor).toEqual(["returnables-digest-tender-b-company-b"]);
   });
 });

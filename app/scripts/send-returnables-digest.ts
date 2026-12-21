@@ -118,6 +118,123 @@ export async function filterCancelledTenders(
   return candidates.filter((c) => !cancelledTenderIds.has(c.tender.id));
 }
 
+/**
+ * Sends (or skips) every candidate's returnables nudge, each independently
+ * isolated.
+ *
+ * Finding 609 (standing solution-architect review, notify rotation): before
+ * this fix, this loop's own body (returnablesMissingMandatoryItems(),
+ * criticalBidRecipients(), claim_notification, sendTransactionalEmail,
+ * record_notification_sent) had no try/catch at all - the identical "batch
+ * non-isolation" bug class already closed elsewhere this window (Findings
+ * 521, 577, 581-586, 588, 590, 592, 597, 598, 599, 603), left unclaimed on
+ * this specific sibling (flagged but not fixed by Finding 590's own original
+ * sweep, and again by Finding 603's own forward note after closing
+ * send-operational-alerts.ts). The underlying supabase-js rpc()/postgrest
+ * call can genuinely reject rather than resolve to `{error}` on a real
+ * network failure - the same established fact every sibling fix this window
+ * relies on. Before this fix, one tender/company pair's own
+ * criticalBidRecipients() (or any other call in the loop) throwing crashed
+ * straight out of main()'s loop, silently discarding every other
+ * tender/company pair's own "missing returnable" nudge that cycle - not just
+ * the broken one.
+ */
+export async function processReturnablesDigestCandidates(
+  supabase: SupabaseService,
+  candidates: ReturnablesWindowCandidate[],
+  appUrl: string,
+): Promise<{ sent: number; skippedNotMapped: number; skippedNothingMissing: number; skippedAlreadyClaimed: number; skippedNoMembers: number }> {
+  let sent = 0;
+  let skippedNotMapped = 0;
+  let skippedNothingMissing = 0;
+  let skippedAlreadyClaimed = 0;
+  let skippedNoMembers = 0;
+
+  for (const { tender, companyId, businessDaysLeft } of candidates) {
+    try {
+      const result = await returnablesMissingMandatoryItems(supabase, tender, companyId);
+      if (!result.mapped) {
+        skippedNotMapped++;
+        continue;
+      }
+      if (result.missingLabels.length === 0) {
+        skippedNothingMissing++;
+        continue;
+      }
+
+      const recipients = await criticalBidRecipients(supabase, companyId);
+      if (recipients.length === 0) {
+        skippedNoMembers++;
+        continue;
+      }
+
+      const contractLabel = tender.contract_no || tender.title || tender.description || "Tender";
+      const { subject, html, text } = returnablesDigestEmail({
+        contractLabel,
+        tenderTitle: tender.title,
+        closingDateText: formatDate(tender.closing_date) ?? tender.closing_date!,
+        businessDaysLeft,
+        missingLabels: result.missingLabels,
+        appUrl,
+        tenderId: tender.id,
+        workspaceAnchor: result.workspaceAnchor,
+      });
+
+      // Claimed only now, right before the real send - not earlier. Found
+      // 2026-10-30: this used to claim BEFORE the recipients lookup and the
+      // render above, both of which can genuinely fail (a network blip, bad
+      // input to the template) - and this key fires "at most ONCE EVER per
+      // tender/company pair" (this file's own header), with nothing that ever
+      // retries it. A failure between the old claim point and the send would
+      // have permanently burned this tender/company's one and only returnables
+      // nudge with nothing ever sent - the same bug class a 2026-10-30 pass
+      // fixed for engine/notify/send_pack_ready_email.py's identical shape.
+      // Unlike scripts/send-discovered-tenders.ts / send-scout-alerts.ts /
+      // send-compliance-digest.ts's own documented "claim-many before a
+      // BATCHED send" tradeoff (one claim per item, one email per company/
+      // batch - claiming early there is deliberate, to avoid a duplicate
+      // across runs), this script sends one email per tender/company pair
+      // with no batching reason to claim early at all.
+      const idempotencyKey = `returnables-digest-${tender.id}-${companyId}`;
+      const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
+        p_idempotency_key: idempotencyKey,
+        p_notification_type: NOTIFICATION_TYPE,
+      });
+      if (claimError) {
+        console.error(`claim_notification failed for tender ${tender.id}, company ${companyId}`, claimError);
+        continue;
+      }
+      if (!claimed) {
+        skippedAlreadyClaimed++;
+        continue;
+      }
+
+      for (const email of recipients) {
+        const sendResult = await sendTransactionalEmail({ to: email, subject, html, text });
+        if (sendResult.status === "sent") sent++;
+        else console.log(`  ${sendResult.status} -> ${email} (${contractLabel})`);
+        const { error: logError } = await supabase.rpc("record_notification_sent", {
+          p_idempotency_key: idempotencyKey,
+          p_notification_type: NOTIFICATION_TYPE,
+          p_recipient_email: email,
+          p_company_id: companyId,
+          p_tender_id: tender.id,
+          p_subject: subject,
+          p_status: sendResult.status,
+          p_resend_id: sendResult.status === "sent" ? sendResult.resendId : null,
+          p_error: sendResult.status === "failed" ? sendResult.error : null,
+        });
+        if (logError) console.error("record_notification_sent failed for returnables_digest", logError);
+      }
+    } catch (e) {
+      console.error(`returnables digest failed for tender ${tender.id}, company ${companyId} - skipping, other candidates still processed`, e);
+      continue;
+    }
+  }
+
+  return { sent, skippedNotMapped, skippedNothingMissing, skippedAlreadyClaimed, skippedNoMembers };
+}
+
 async function main() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -181,88 +298,8 @@ async function main() {
     return;
   }
 
-  let sent = 0;
-  let skippedNotMapped = 0;
-  let skippedNothingMissing = 0;
-  let skippedAlreadyClaimed = 0;
-  let skippedNoMembers = 0;
-
-  for (const { tender, companyId, businessDaysLeft } of candidates) {
-    const result = await returnablesMissingMandatoryItems(supabase, tender, companyId);
-    if (!result.mapped) {
-      skippedNotMapped++;
-      continue;
-    }
-    if (result.missingLabels.length === 0) {
-      skippedNothingMissing++;
-      continue;
-    }
-
-    const recipients = await criticalBidRecipients(supabase, companyId);
-    if (recipients.length === 0) {
-      skippedNoMembers++;
-      continue;
-    }
-
-    const contractLabel = tender.contract_no || tender.title || tender.description || "Tender";
-    const { subject, html, text } = returnablesDigestEmail({
-      contractLabel,
-      tenderTitle: tender.title,
-      closingDateText: formatDate(tender.closing_date) ?? tender.closing_date!,
-      businessDaysLeft,
-      missingLabels: result.missingLabels,
-      appUrl,
-      tenderId: tender.id,
-      workspaceAnchor: result.workspaceAnchor,
-    });
-
-    // Claimed only now, right before the real send - not earlier. Found
-    // 2026-10-30: this used to claim BEFORE the recipients lookup and the
-    // render above, both of which can genuinely fail (a network blip, bad
-    // input to the template) - and this key fires "at most ONCE EVER per
-    // tender/company pair" (this file's own header), with nothing that ever
-    // retries it. A failure between the old claim point and the send would
-    // have permanently burned this tender/company's one and only returnables
-    // nudge with nothing ever sent - the same bug class a 2026-10-30 pass
-    // fixed for engine/notify/send_pack_ready_email.py's identical shape.
-    // Unlike scripts/send-discovered-tenders.ts / send-scout-alerts.ts /
-    // send-compliance-digest.ts's own documented "claim-many before a
-    // BATCHED send" tradeoff (one claim per item, one email per company/
-    // batch - claiming early there is deliberate, to avoid a duplicate
-    // across runs), this script sends one email per tender/company pair
-    // with no batching reason to claim early at all.
-    const idempotencyKey = `returnables-digest-${tender.id}-${companyId}`;
-    const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
-      p_idempotency_key: idempotencyKey,
-      p_notification_type: NOTIFICATION_TYPE,
-    });
-    if (claimError) {
-      console.error(`claim_notification failed for tender ${tender.id}, company ${companyId}`, claimError);
-      continue;
-    }
-    if (!claimed) {
-      skippedAlreadyClaimed++;
-      continue;
-    }
-
-    for (const email of recipients) {
-      const sendResult = await sendTransactionalEmail({ to: email, subject, html, text });
-      if (sendResult.status === "sent") sent++;
-      else console.log(`  ${sendResult.status} -> ${email} (${contractLabel})`);
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: NOTIFICATION_TYPE,
-        p_recipient_email: email,
-        p_company_id: companyId,
-        p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: sendResult.status,
-        p_resend_id: sendResult.status === "sent" ? sendResult.resendId : null,
-        p_error: sendResult.status === "failed" ? sendResult.error : null,
-      });
-      if (logError) console.error("record_notification_sent failed for returnables_digest", logError);
-    }
-  }
+  const { sent, skippedNotMapped, skippedNothingMissing, skippedAlreadyClaimed, skippedNoMembers } =
+    await processReturnablesDigestCandidates(supabase, candidates, appUrl);
 
   console.log(
     `Returnables digest: ${sent} sent, ${skippedNotMapped} not mapped for this family yet, ${skippedNothingMissing} with nothing mandatory missing, ` +
