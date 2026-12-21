@@ -359,6 +359,95 @@ def test_gather_pack_inputs_signatory_fallback():
           "does not crash", signatory4 is None, signatory4)
 
 
+class RaisesOnNthDownload(FakeClient):
+    """Models a transient Supabase Storage failure on the Nth download call
+    overall; earlier and later ones succeed. Matches the real client.download()
+    shape: writes the dest file and returns its path."""
+    def __init__(self, rows, fail_on):
+        super().__init__(rows)
+        self.downloads = 0
+        self.fail_on = fail_on
+
+    def download(self, bucket, path, dest):
+        self.downloads += 1
+        if self.downloads == self.fail_on:
+            raise RuntimeError("simulated transient Supabase Storage failure")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(b"x")
+        return dest
+
+
+def test_gather_pack_inputs_isolates_a_bad_vault_document_download():
+    print("gather_pack_inputs(): one vault document's own download failure must not crash the whole pack build")
+    # Finding 606 (standing QA pass): this loop (and the tender-upload loop
+    # right after it) had no per-item guard at all - unlike
+    # download_tender_documents()'s own documented "a document that fails is
+    # noted, not fatal" rule a few hundred lines up in this same file, and
+    # unlike this same function's own evidence/CV loops further down
+    # (Finding 599). Both loops run BEFORE signatory/evidence/CV are even
+    # gathered, so one vault document's transient Storage failure crashed
+    # the whole pack-generation job before any of that work happened -
+    # discarding every already-downloaded vault file too, not just the one
+    # that failed.
+    job = {"company_id": "co-a", "tender_id": "t-a"}
+    tender = {"id": "t-a"}
+    manifest = {"experience_evidence": {}, "roles": []}
+    company = {"id": "co-a", "legal_name": "Mzansi Roads & Civils (Pty) Ltd",
+               "sars_tcs_pin_document_path": "co-a/vault/sars.pdf",
+               "bee_proof_document_path": "co-a/vault/bee.pdf"}
+    rows = [company]
+    client = RaisesOnNthDownload(rows, fail_on=2)
+    alerts = []
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        _, _, files, _, _, _ = pgj.gather_pack_inputs(client, job, tender, manifest, tempfile.mkdtemp())
+    finally:
+        pgj.system_alerts.record = real_record
+
+    check("the whole call does not crash", True)
+    check("the first vault column's own successful download is still included, not discarded by the "
+          "second column's crash", "vault:sars_tcs_pin_document_path" in files, files)
+    check("the failing vault column is simply left out (downstream already reads this dict with "
+          "files.get(...), so an absent key is the honest 'not on file for this build' outcome)",
+          "vault:bee_proof_document_path" not in files, files)
+    check("a warning alert was recorded naming the failed column",
+          any("bee_proof_document_path" in str(a) for a, kw in alerts), alerts)
+
+
+def test_gather_pack_inputs_isolates_a_bad_tender_upload_download():
+    print("gather_pack_inputs(): one tender-upload answer's own download failure must not crash the whole pack build")
+    job = {"company_id": "co-a", "tender_id": "t-a"}
+    tender = {"id": "t-a"}
+    manifest = {"experience_evidence": {}, "roles": []}
+    company = {"id": "co-a", "legal_name": "Mzansi Roads & Civils (Pty) Ltd"}
+    rows = [
+        company,
+        {"field_key": "upload:returnable_a", "company_id": "co-a", "tender_id": "t-a",
+         "value": "uploaded", "storage_path": "co-a/uploads/a.pdf"},
+        {"field_key": "upload:returnable_b", "company_id": "co-a", "tender_id": "t-a",
+         "value": "uploaded", "storage_path": "co-a/uploads/b.pdf"},
+    ]
+    client = RaisesOnNthDownload(rows, fail_on=2)
+    alerts = []
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        _, answers, files, _, _, _ = pgj.gather_pack_inputs(client, job, tender, manifest, tempfile.mkdtemp())
+    finally:
+        pgj.system_alerts.record = real_record
+
+    check("the whole call does not crash", True)
+    check("both answers are still recorded (the crash is only in the download, not the read)",
+          answers.get("upload:returnable_a") == "uploaded" and answers.get("upload:returnable_b") == "uploaded", answers)
+    check("the first upload's own successful download is still included",
+          "upload:returnable_a" in files, files)
+    check("the failing upload is simply left out, not crashing the rest", "upload:returnable_b" not in files, files)
+    check("a warning alert was recorded naming the failed field_key",
+          any("upload:returnable_b" in str(a) for a, kw in alerts), alerts)
+
+
 def test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails():
     print("poll_once(): a crash on one job's own claim does not skip every OTHER pending job")
     # Finding (2026-11-04): process_job()'s own claim (client.update(...))
@@ -596,6 +685,8 @@ def main():
     test_within_malformed_completion_date_alert_carries_company_id()
     test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id()
     test_gather_pack_inputs_signatory_fallback()
+    test_gather_pack_inputs_isolates_a_bad_vault_document_download()
+    test_gather_pack_inputs_isolates_a_bad_tender_upload_download()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()

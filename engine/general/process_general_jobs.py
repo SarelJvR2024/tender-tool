@@ -711,12 +711,40 @@ def gather_pack_inputs(client, job, tender, manifest, work, prefer_manifest_rule
     files = {}
     for col in VAULT_COLUMNS:
         if company.get(col):
-            own_path(company[col], job["company_id"], "Vault document")
-            files["vault:" + col] = client.download(VAULT_BUCKET, company[col], os.path.join(files_dir, "vault", os.path.basename(company[col])))
+            try:
+                own_path(company[col], job["company_id"], "Vault document")
+                files["vault:" + col] = client.download(VAULT_BUCKET, company[col],
+                                                         os.path.join(files_dir, "vault", os.path.basename(company[col])))
+            except Exception as e:
+                # Finding 606 (standing QA pass): this loop and the upload
+                # loop below had no per-item guard at all - unlike
+                # download_tender_documents() above, whose own docstring
+                # states the rule both loops should have followed ("a
+                # document that fails is noted, not fatal - one bad link
+                # must not hide the rest"), and unlike the evidence/CV
+                # loops further down this same function (Finding 599). Both
+                # loops run before signatory/evidence/CV are even gathered,
+                # so one vault document's transient Storage failure crashed
+                # the whole pack job before any of that work happened -
+                # discarding every already-downloaded vault file too.
+                # Downstream (build_general_pack.py) already reads this dict
+                # with files.get(...), never direct indexing, so simply
+                # leaving the key unset is the same honest "not on file for
+                # this build" outcome it already handles.
+                system_alerts.record("general", f"Vault document for column {col!r} could not be downloaded "
+                                     f"({type(e).__name__}) - left out of this pack; the rest of the pack still built.",
+                                     "warning", exc=e, context={"company_id": job["company_id"], "column": col})
     for a in answer_rows:
         if a.get("storage_path") and a["field_key"].startswith("upload:"):
-            own_path(a["storage_path"], job["company_id"], "Tender upload")
-            files[a["field_key"]] = client.download(VAULT_BUCKET, a["storage_path"], os.path.join(files_dir, "uploads", os.path.basename(a["storage_path"])))
+            try:
+                own_path(a["storage_path"], job["company_id"], "Tender upload")
+                files[a["field_key"]] = client.download(VAULT_BUCKET, a["storage_path"],
+                                                         os.path.join(files_dir, "uploads", os.path.basename(a["storage_path"])))
+            except Exception as e:
+                system_alerts.record("general", f"Tender upload {a['field_key']!r} could not be downloaded "
+                                     f"({type(e).__name__}) - left out of this pack; the rest of the pack still built.",
+                                     "warning", exc=e, context={"company_id": job["company_id"], "tender_id": tender.get("id"),
+                                                               "field_key": a["field_key"]})
 
     signatory = None
     sid = answers.get("signatory_person_id")
