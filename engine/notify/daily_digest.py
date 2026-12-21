@@ -820,7 +820,29 @@ def main():
         seen, seen_loaded = watch_deadlines.load_seen_db(client, DIGEST_CONSUMER)
         readiness_seen, readiness_loaded = load_readiness_seen_db(client)
         owners = {}
-        document_expiry = document_expiry_signals(url, key, seen, today, args.doc_lead_days)
+        # Finding 611 (standing QA/robustness review, 2026-12-21, compliance/
+        # reminders rotation, 40th lap): document_expiry_signals() alone chains
+        # 8 separate Supabase-reading find_* calls (company documents, person
+        # credentials, the registrations catalog, property documents, and
+        # each of their "lapses before closing" siblings) with a bare `+`
+        # between them - a single transient Supabase/PostgREST failure in ANY
+        # one of the 8 raised straight out of this call, uncaught, before the
+        # per-roster-entry loop further down (which has its own isolation)
+        # ever ran: confirmed live, no --out file is even written, so EVERY
+        # company loses its ENTIRE digest that day, not just its document-
+        # expiry section. The sibling calls right below this one (tender_tasks/
+        # readiness_changes, and tender_updates/reassessed further down) were
+        # already isolated the same way on a prior pass (PR #524, Finding 584)
+        # - this one call was the one left out. Isolated the same way its
+        # neighbours already are.
+        try:
+            document_expiry = document_expiry_signals(url, key, seen, today, args.doc_lead_days)
+        except Exception as e:
+            print(f"WARNING: document/registration/property expiry could not be read ({e}) - "
+                  "digest goes out without that section.")
+            system_alerts.record("digest", f"The daily digest could not read document expiry: {type(e).__name__}: {e}",
+                                 "error", exc=e)
+            document_expiry = []
         tender_tasks = watch_deadlines.find_due_tasks(url, key, seen, today, args.task_lead_days)
         readiness_changes = find_readiness_changes(url, key, readiness_seen, today, owners)
         # Updates the tender-update watch already alerted on, not yet in a

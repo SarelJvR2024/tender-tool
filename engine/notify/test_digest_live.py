@@ -310,6 +310,34 @@ def main():
         daily_digest.tender_changes.run = real_run
         daily_digest.system_alerts.record = real_record
 
+    print("document_expiry_signals() failing must not cost EVERY roster entry their entire digest (Finding 611)")
+    # document_expiry_signals() chains 8 separate Supabase-reading find_*
+    # calls with a bare `+` - before this fix, a single one of them raising
+    # propagated straight out of main(), before the per-roster-entry loop
+    # (which has its own isolation, tested above) ever ran: no --out file at
+    # all, every roster entry loses its ENTIRE digest, not just this one
+    # section. Confirmed live by monkeypatching the real function (not a
+    # sub-call) so this test survives either call order relative to PR #524's
+    # own, separately-isolated tender_tasks/readiness_changes fix.
+    real_document_expiry_signals = daily_digest.document_expiry_signals
+    real_record = daily_digest.system_alerts.record
+    recorded = []
+    daily_digest.system_alerts.record = lambda *a, **kw: recorded.append((a, kw))
+
+    def broken_document_expiry_signals(*a, **kw):
+        raise RuntimeError("simulated transient Supabase/PostgREST failure (document expiry)")
+    daily_digest.document_expiry_signals = broken_document_expiry_signals
+    try:
+        digests = run()
+        check(sorted(digests) == ["a team member (no e-mail found)", "lerato@architects.example",
+                                   "pieter@architects.example", "thandi@guarding.example"],
+              f"every roster entry still gets a digest when document_expiry_signals() raises ({sorted(digests)})")
+        check(any(c[0][0] == "digest" and "document expiry" in c[0][1] for c in recorded),
+              f"the failure is recorded as a system alert, not just a print ({recorded})")
+    finally:
+        daily_digest.document_expiry_signals = real_document_expiry_signals
+        daily_digest.system_alerts.record = real_record
+
     print("a roster entry whose own digest build crashes is alerted with its company_id, not just its own alert "
           "(standing review, 2026-11-07 - re-verification of Finding 192's own 'all 6 bridges swept' claim: this "
           "file's own per-roster-entry alert wasn't one of the 6 bridges Finding 192 covered, but is the exact "
