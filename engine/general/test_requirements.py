@@ -483,6 +483,47 @@ def check_zip_decompression_bomb_is_capped():
               len(docs3) == 1 and docs3[0]["format"] == "txt" and not docs3[0].get("unreadable"), docs3)
 
 
+def check_unreadable_zip_reason_is_not_overwritten_by_read_document():
+    print("Finding 608: a zip collect_documents() already flagged unreadable (corrupt, or "
+          "decompression-bomb-tripped) must keep ITS OWN specific reason through read_document() - "
+          "not have it silently overwritten by the generic 'not a format this can read' fallback")
+    import zipfile
+    with tempfile.TemporaryDirectory() as d:
+        # A corrupt zip: collect_documents() flags it "corrupt zip".
+        bad_zip = os.path.join(d, "bad.zip")
+        with open(bad_zip, "wb") as f:
+            f.write(b"PK\x03\x04not a real zip body at all")
+        doc = req.read_document(req.collect_documents([bad_zip], d)[0], d)
+        check("format is still 'zip'", doc["format"] == "zip", doc["format"])
+        check("the specific 'corrupt zip' reason survives read_document(), not overwritten",
+              doc.get("unreadable") == "corrupt zip", doc.get("unreadable"))
+        check("text stays empty", doc["text"] == "")
+
+        # A decompression-bomb-tripped zip: collect_documents() flags it with its
+        # own size-guard reason (Finding 587's own total-cap message included).
+        bomb_zip = os.path.join(d, "bomb.zip")
+        with zipfile.ZipFile(bomb_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            zi = zipfile.ZipInfo("evil.docx")
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with z.open(zi, "w") as f:
+                chunk = b"\x00" * (1024 * 1024)
+                for _ in range(301):  # over the 300MB per-member cap
+                    f.write(chunk)
+        bomb_doc = req.read_document(req.collect_documents([bomb_zip], d)[0], d)
+        check("the decompression-bomb reason survives read_document() too, not overwritten",
+              bool(bomb_doc.get("unreadable")) and "format this can read" not in bomb_doc["unreadable"],
+              bomb_doc.get("unreadable"))
+
+        # A genuinely unrecognized format (Finding 112's own real case) must still
+        # get the generic fallback - this fix must not silence that one.
+        unknown = os.path.join(d, "SBD Forms Part A.1")
+        with open(unknown, "wb") as f:
+            f.write(b"real readable bytes")
+        unknown_doc = req.read_document(req.collect_documents([unknown], d)[0], d)
+        check("Finding 112's own unrecognized-extension case is unaffected",
+              "not a format this can read" in (unknown_doc.get("unreadable") or ""), unknown_doc.get("unreadable"))
+
+
 def check_docx_zip_bomb_guard_caps_python_docx_parse():
     print("\nStanding review (2026-11-09): docx_text() opens a .docx (itself a zip "
           "container) directly via python-docx, a SEPARATE path from collect_documents()'s "
@@ -590,6 +631,7 @@ def main():
     check_combined_bulletin_detection()
     check_person_registration_detection()
     check_zip_decompression_bomb_is_capped()
+    check_unreadable_zip_reason_is_not_overwritten_by_read_document()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
 
