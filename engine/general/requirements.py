@@ -259,7 +259,31 @@ def collect_documents(paths, work_dir):
 
 def read_document(doc, work_dir):
     """Fills doc['text'] and, for a legacy .doc, doc['converted_docx'] (the
-    LibreOffice .docx conversion the filler can work on)."""
+    LibreOffice .docx conversion the filler can work on).
+
+    Finding 608 (standing QA/robustness review): collect_documents() already
+    marks a zip entry `unreadable` with a specific, actionable reason when it
+    couldn't be extracted at all - "corrupt zip", or Finding 587's own
+    "decompresses past the size guard - not extracted" - before this function
+    ever sees it. This dispatch used to run unconditionally on every entry
+    regardless of that, and `doc["format"]` for such an entry is still "zip"
+    (it is never one of pdf/docx/doc/txt), so it fell into the final `else`
+    branch below (added by Finding 112 for a genuinely different case - an
+    unrecognized file extension) and had that specific reason silently
+    OVERWRITTEN with the generic "not a format this can read (zip) -
+    re-upload it as a PDF or Word document" - actively misleading advice for
+    a file that WAS a zip, just one that failed to extract for a reason the
+    person uploading it could otherwise have acted on (re-download a corrupt
+    file; investigate a suspiciously huge one). Confirmed live: a corrupt zip
+    and a bomb-tripped zip both reproduced this exact overwrite before this
+    fix. `intake_rec["unreadable_documents"]` (process_general_jobs.py) shows
+    this `unreadable` string to the person reviewing intake verbatim - the
+    same "silent wrong answer, not an empty one" failure mode Finding 112's
+    own write-up names, just reintroduced by that same fix for this one
+    upstream-already-unreadable case it didn't consider."""
+    if doc.get("unreadable"):
+        doc["text"] = ""
+        return doc
     fmt = doc["format"]
     text = ""
     if fmt == "pdf":
