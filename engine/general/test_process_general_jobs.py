@@ -587,6 +587,55 @@ def test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_f
           client.removed == [(pgj.TENDER_DOCS_BUCKET, ["t1/technical_xlsm.xlsm"])], client.removed)
 
 
+def test_process_job_does_not_resurrect_a_stale_reclaimed_extraction_to_ready():
+    print("process_job(): an extraction job whose row a concurrent stale-reclaim sweep "
+          "already marked 'failed' is not silently flipped back to 'ready' by this worker's "
+          "own completion write")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'ready' PATCH had no status filter at all (unlike the
+    # claim just above it, status=eq.requested&engine=eq.general) - so if a
+    # DIFFERENT invocation's fail_stale_jobs() sweep marked this exact row
+    # 'failed' while THIS worker was still legitimately working on it (a job
+    # running past STALE_AFTER_MINUTES while still alive, not crashed), this
+    # write silently overwrote 'failed' back to 'ready' with no alert,
+    # discarding the real error_message and masking that the row had already
+    # been acted on.
+    job = {"id": "job-reclaimed", "status": "requested", "engine": "general", "kind": "extract_requirements",
+          "company_id": "co-a", "tender_id": "t-a"}
+    client = FakeClient([dict(job)])
+    work_root = tempfile.mkdtemp(prefix="test_general_reclaim_race_")
+
+    def fake_run_extraction(client, job, work_root, fetch=None):
+        # Models a concurrent fail_stale_jobs() sweep flipping this exact
+        # row to 'failed' while this worker was still mid-extraction -
+        # directly, bypassing this FakeClient's own update(), the same way a
+        # SEPARATE process's own Supabase write would reach the real row out
+        # from under this one.
+        client.rows[0]["status"] = "failed"
+        return "3 position(s) found"
+
+    real_run_extraction = pgj.run_extraction
+    alerts = []
+    pgj.run_extraction = fake_run_extraction
+    real_record = pgj.system_alerts.record
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = pgj.process_job(client, job, work_root, fetch=None)
+    finally:
+        pgj.run_extraction = real_run_extraction
+        pgj.system_alerts.record = real_record
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    check("process_job() still returns True (handled, not a crash)", result is True)
+    check("the row stays 'failed', not silently resurrected to 'ready'",
+          client.rows[0]["status"] == "failed", client.rows[0])
+    check("exactly one alert was recorded for the orphaned extraction result", len(alerts) == 1, alerts)
+    if alerts:
+        args, kw = alerts[0]
+        check("the alert is 'error' severity", args[2] == "error", args)
+        check("the alert names the orphaned job", kw.get("context", {}).get("job_id") == "job-reclaimed", kw)
+
+
 def main():
     test_fail_stale_jobs_recovers_a_stuck_general_job()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
@@ -599,6 +648,7 @@ def main():
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
+    test_process_job_does_not_resurrect_a_stale_reclaimed_extraction_to_ready()
 
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)

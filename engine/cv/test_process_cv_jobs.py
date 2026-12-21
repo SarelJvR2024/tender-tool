@@ -420,6 +420,62 @@ test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
 test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
 test_process_job_cleans_up_storage_when_a_later_upload_fails()
 
+
+def test_process_job_does_not_resurrect_a_stale_reclaimed_job_to_ready():
+    print("process_job(): a job whose row a concurrent stale-reclaim sweep already marked "
+          "'failed' is not silently flipped back to 'ready' by this worker's own completion write")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'ready' PATCH had no status filter at all (unlike the
+    # claim just above it, status=eq.requested) - so if a DIFFERENT invocation's
+    # fail_stale_jobs() sweep marked this exact row 'failed' while THIS worker
+    # was still legitimately working on it (a job running past
+    # STALE_AFTER_MINUTES while still alive, not crashed), this write silently
+    # overwrote 'failed' back to 'ready' with no alert, discarding the real
+    # error_message and masking that the row had already been acted on.
+    job = {"id": "job-reclaimed", "format": "sanral_keyperson", "detail": "full",
+           "company_id": "c1", "person_id": "p1"}
+
+    def queue_stub(url, key, method, path, body=None):
+        if method == "PATCH" and path.startswith("generated_cvs") and "status=eq.requested" in path:
+            return [{"id": "job-reclaimed"}]  # claim succeeds
+        if method == "PATCH" and path == "generated_cvs?id=eq.job-reclaimed&status=eq.generating":
+            # Models a concurrent fail_stale_jobs() sweep having already
+            # flipped this row to 'failed' between the claim and this write -
+            # PostgREST's own WHERE no longer matches, so it returns nothing.
+            return []
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    alerts = []
+    original_request, original_fetch = pcj.supabase_request, pcj.fetch_job_context
+    original_builder, original_convert = pcj.generate_cv.build_sanral_keyperson, pcj.generate_cv._convert_to_pdf
+    original_upload, original_record = pcj.storage_upload, pcj.system_alerts.record
+    pcj.supabase_request = queue_stub
+    pcj.fetch_job_context = lambda url, key, job: (
+        {"company": {"legal_name": "Klipcorp"}, "key_people": [{"name": "Jane Doe"}]}, None)
+    pcj.generate_cv.build_sanral_keyperson = lambda *a, **kw: FakeDoc()
+    pcj.generate_cv._convert_to_pdf = lambda docx_local, out_dir: docx_local.replace(".docx", ".pdf")
+    pcj.storage_upload = lambda *a, **kw: None
+    pcj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = pcj.process_job("https://x", "key", job, "/tmp")
+    finally:
+        pcj.supabase_request = original_request
+        pcj.fetch_job_context = original_fetch
+        pcj.generate_cv.build_sanral_keyperson = original_builder
+        pcj.generate_cv._convert_to_pdf = original_convert
+        pcj.storage_upload = original_upload
+        pcj.system_alerts.record = original_record
+
+    check("process_job() still returns True (handled, not a crash)", result is True)
+    check("exactly one alert was recorded for the orphaned output", len(alerts) == 1, alerts)
+    if alerts:
+        args, kw = alerts[0]
+        check("the alert is 'error' severity", args[2] == "error", args)
+        check("the alert names the orphaned job", kw.get("context", {}).get("job_id") == "job-reclaimed", kw)
+
+
+test_process_job_does_not_resurrect_a_stale_reclaimed_job_to_ready()
+
 print(f"\n{len(FAILS)} failure(s)")
 if FAILS:
     sys.exit(1)

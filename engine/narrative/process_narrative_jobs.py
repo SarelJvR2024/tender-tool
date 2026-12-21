@@ -326,8 +326,25 @@ def process_one(url, key, job, out_dir):
         storage_upload(url, key, "narrative-documents", object_path,
                        local_path, "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
 
-        supabase_request(
-            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}",
+        # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): this write
+        # used to have no status filter at all, unlike claim_job()'s own claiming
+        # PATCH (status=eq.requested, documented above as already needing to be
+        # atomic because overlapping invocations are an expected shape for this
+        # table) and fail_stale_jobs()'s own mark-failed PATCH (status=eq.
+        # generating). A job that legitimately runs past STALE_AFTER_MINUTES
+        # while this worker is still alive (not crashed - just slow) can have
+        # its row flipped to 'failed' by a DIFFERENT invocation's fail_stale_
+        # jobs() sweep while this one is still working - and this write then
+        # silently overwrote that 'failed' status back to 'ready' with no filter
+        # at all, discarding the stale-reclaim alert and its real error_message,
+        # even though a human may have already acted on "failed" (e.g.
+        # requesting the document again, which would then build it a second
+        # time). Conditioning this write the same way the claim already is means
+        # it only succeeds while the row is still genuinely ours; an empty
+        # result means something else already changed it, which is itself
+        # alert-worthy, not silently discarded.
+        updated = supabase_request(
+            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
             {
                 "status": "ready",
                 "generated_storage_path": object_path,
@@ -341,6 +358,16 @@ def process_one(url, key, job, out_dir):
                 "completed_at": _now_iso(),
             },
         )
+        if not updated:
+            system_alerts.record("narrative", f"Narrative document {job['id']}'s file was generated and uploaded "
+                                               f"({object_path}) but its row was no longer 'generating' when this "
+                                               "worker finished - most likely a stale-reclaim sweep already "
+                                               "marked it failed while this worker was still working. The real "
+                                               "output exists in Storage but was not linked to the row - check "
+                                               "it by hand.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id"), "generated_storage_path": object_path})
+            print(f"[orphaned] {job['id']}: document generated but the row was no longer 'generating' - alerted")
     except SetupError as e:
         # Not this job's fault - revert to 'requested' so it's picked up
         # again once the worker is actually configured, same reasoning as

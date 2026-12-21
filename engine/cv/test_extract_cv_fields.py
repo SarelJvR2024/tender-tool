@@ -717,6 +717,55 @@ def test_safe_update_alert_carries_company_id():
         check(ctx.get("company_id") == "c-safe-update", f"the alert carries the upload's own company_id ({ctx})")
 
 
+def test_process_upload_does_not_resurrect_a_stale_reclaimed_upload_to_extracted():
+    print("5e. process_upload(): an upload whose row a concurrent stale-reclaim sweep "
+          "already marked 'extraction_failed' is not silently flipped back to 'extracted' "
+          "by this worker's own completion write")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'extracted' PATCH had no status filter at all (unlike
+    # claim_upload()'s own claiming PATCH, status=eq.extraction_requested, and
+    # fail_stale_uploads()'s own self-heal/mark-failed PATCHes, both status=
+    # eq.extracting). An extraction that legitimately runs past
+    # STALE_AFTER_MINUTES while this worker is still alive (not crashed -
+    # just slow) can have its row flipped to 'extraction_failed' by a
+    # DIFFERENT invocation's stale-reclaim sweep while this one is still
+    # working - and this write then silently overwrote that failed status
+    # back to 'extracted' with no filter at all, discarding the alert and
+    # its real extraction_error.
+    db = MemoryDb({})
+    db.tables["cv_uploads"] = [{"id": "u1", "company_id": "c1", "person_id": "p1",
+                               "storage_path": "c1/people/p1/uploads/x.docx", "status": "extraction_requested"}]
+    real_extract_from_file = x.extract_from_file
+
+    def fake_extract_from_file(path, work_dir, client=None):
+        # Models a concurrent fail_stale_uploads() sweep flipping this exact
+        # row to 'extraction_failed' while this worker was still mid-extraction.
+        db.tables["cv_uploads"][0]["status"] = "extraction_failed"
+        return ({"person": {}, "projects": []}, [], {"text_method": "native", "source_pages": 1,
+               "source_text_chars": 10, "model": "stub", "usage": {}})
+
+    alerts = []
+    real_request, real_download, real_record = x.supabase_request, x.storage_download, x.system_alerts.record
+    x.supabase_request, x.storage_download = db.request, lambda *a, **k: None
+    x.extract_from_file = fake_extract_from_file
+    x.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = x.process_upload("u", "k", db.tables["cv_uploads"][0], client_factory=lambda: object())
+    finally:
+        x.supabase_request, x.storage_download, x.system_alerts.record = real_request, real_download, real_record
+        x.extract_from_file = real_extract_from_file
+
+    check(result is True, "process_upload still returns True (handled, not a crash)")
+    row = db.tables["cv_uploads"][0]
+    check(row["status"] == "extraction_failed",
+          f"the row stays 'extraction_failed', not silently resurrected to 'extracted' ({row})")
+    check(len(alerts) == 1, f"exactly one alert was recorded for the orphaned result ({alerts})")
+    if alerts:
+        args, kw = alerts[0]
+        check(args[2] == "error", f"the alert is 'error' severity ({args})")
+        check(kw.get("context", {}).get("cv_upload_id") == "u1", f"the alert names the orphaned upload ({kw})")
+
+
 def test_ocr(docx_path, tmp):
     """EXPERIMENTAL OCR path (engine/ocr/scan_ocr.py). Needs tesseract; skipped
     (stated, not silently) where it isn't installed."""
@@ -851,6 +900,7 @@ def main():
         test_fail_stale_uploads_alerts_carry_company_id()
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
         test_safe_update_alert_carries_company_id()
+        test_process_upload_does_not_resurrect_a_stale_reclaimed_upload_to_extracted()
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()

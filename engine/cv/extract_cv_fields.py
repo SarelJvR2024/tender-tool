@@ -972,8 +972,35 @@ def process_upload(url, key, upload, client_factory=default_llm_client):
             "source_text_chars": info["source_text_chars"], "model": info.get("model"),
             "usage": info.get("usage"),
         })
-        supabase_request(url, key, "PATCH", f"cv_uploads?id=eq.{upload['id']}", {
+        # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): this write
+        # used to have no status filter at all, unlike claim_upload()'s own
+        # claiming PATCH (status=eq.extraction_requested) and fail_stale_uploads()'s
+        # own self-heal/mark-failed PATCHes elsewhere in this file (both status=
+        # eq.extracting). An extraction that legitimately runs past
+        # STALE_AFTER_MINUTES while this worker is still alive (not crashed -
+        # just slow) can have its row flipped to 'extraction_failed' by a
+        # DIFFERENT invocation's stale-reclaim sweep while this one is still
+        # working - and this write then silently overwrote that failed status
+        # back to 'extracted' with no filter at all, discarding the alert and
+        # its real extraction_error, even though a human may have already acted
+        # on the failure (e.g. uploading the CV again, which would then extract
+        # it a second time). Conditioning this write the same way the claim
+        # already is means it only succeeds while the row is still genuinely
+        # ours; an empty result means something else already changed it, which
+        # is itself alert-worthy, not silently discarded.
+        updated = supabase_request(url, key, "PATCH", f"cv_uploads?id=eq.{upload['id']}&status=eq.extracting", {
             "status": "extracted", "extraction_completed_at": _now_iso(), "extraction_error": None})
+        if not updated:
+            system_alerts.record("cv_extract", f"CV upload {upload['id']} was extracted and its result was "
+                                               "written, but the upload row was no longer 'extracting' when this "
+                                               "worker finished - most likely a stale-reclaim sweep already "
+                                               "marked it failed while this worker was still working. The real "
+                                               "result exists in cv_extraction_results but the upload row was "
+                                               "not linked to it - check it by hand.", "error",
+                                 context={"cv_upload_id": upload["id"], "company_id": upload.get("company_id"),
+                                          "person_id": upload.get("person_id")})
+            print(f"[orphaned] cv_upload {upload['id']}: extracted but the row was no longer 'extracting' - alerted")
+            return True
         print(f"[extracted] cv_upload {upload['id']}: {len(proposal['person'])} field(s), "
               f"{len(proposal['projects'])} project(s), {len(warnings)} warning(s)")
         return True

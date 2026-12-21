@@ -276,6 +276,65 @@ def test_process_one_happy_path_writes_ready_with_every_generation_field():
     check("generated_storage_path points under this tender/job", "t1" in row.get("generated_storage_path", ""))
 
 
+def test_process_one_does_not_resurrect_a_stale_reclaimed_job_to_ready():
+    print("process_one(): a narrative job whose row a concurrent stale-reclaim sweep "
+          "already marked 'failed' is not silently flipped back to 'ready' by this worker's "
+          "own completion write")
+    # QA pass, 2026-12-21 (worker/job-queue rotation, Finding 607): before this
+    # fix, the final 'ready' PATCH had no status filter at all (unlike claim_job()'s
+    # own claiming PATCH, status=eq.requested, and fail_stale_jobs()'s own
+    # mark-failed PATCH, status=eq.generating). A job that legitimately runs
+    # past STALE_AFTER_MINUTES while this worker is still alive (not crashed -
+    # just slow) can have its row flipped to 'failed' by a DIFFERENT
+    # invocation's fail_stale_jobs() sweep while this one is still working -
+    # and this write then silently overwrote 'failed' back to 'ready' with no
+    # filter at all, discarding the stale-reclaim alert and its real
+    # error_message.
+    db = FakeDB({
+        "narrative_documents": [{"id": "job-reclaimed", "status": "requested"}],
+        "companies": [{"id": "c1", "legal_name": "Mahlangu Civils"}],
+        "tenders": [{"id": "t1", "contract_no": "N.004-010-2026/1F", "title": "N4 Rehab", "buyer": "SANRAL"}],
+        "people": [], "experience_items": [],
+    })
+
+    def fake_build_docx(*a, **k):
+        # Models a concurrent fail_stale_jobs() sweep flipping this exact
+        # row to 'failed' while this worker was still mid-build.
+        db.tables["narrative_documents"][0]["status"] = "failed"
+
+    alerts = []
+    original_db, original_build_docx, original_storage_upload, original_generate, original_record = (
+        pnj.supabase_request, pnj.build_docx, pnj.storage_upload, pnj.generate_with_uniqueness_check,
+        pnj.system_alerts.record)
+    pnj.supabase_request = db
+    pnj.build_docx = fake_build_docx
+    pnj.storage_upload = lambda *a, **k: None
+    pnj.generate_with_uniqueness_check = lambda context, other_texts: {
+        "sections": [], "plain_text": "Dear Sir/Madam...", "similarity_score": 0.12,
+        "similarity_flagged": False, "regenerated_for_distinctness": False,
+        "quality_review_passes": 2, "quality_flagged": False,
+    }
+    pnj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        pnj.process_one("url", "key", {"id": "job-reclaimed", "company_id": "c1", "tender_id": "t1",
+                                        "kind": "cover_letter", "style_length": "standard",
+                                        "style_detail": "detailed", "style_visual": "structured",
+                                        "style_color": "navy"}, "/tmp")
+    finally:
+        (pnj.supabase_request, pnj.build_docx, pnj.storage_upload,
+         pnj.generate_with_uniqueness_check, pnj.system_alerts.record) = (
+            original_db, original_build_docx, original_storage_upload, original_generate, original_record)
+
+    row = db.tables["narrative_documents"][0]
+    check("the row stays 'failed', not silently resurrected to 'ready'", row["status"] == "failed", row)
+    check("generated_text was never written to the orphaned row", "generated_text" not in row, row)
+    check("exactly one alert was recorded for the orphaned document", len(alerts) == 1, alerts)
+    if alerts:
+        args, kw = alerts[0]
+        check("the alert is 'error' severity", args[2] == "error", args)
+        check("the alert names the orphaned job", kw.get("context", {}).get("job_id") == "job-reclaimed", kw)
+
+
 def test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises():
     """The two 'not this job's fault' exceptions are handled on purpose
     differently: TransientError is swallowed so the loop carries on to the
@@ -584,6 +643,7 @@ def main():
     test_claim_job_defers_not_fails_when_a_different_company_already_holds_the_same_tender_kind_slot()
     test_fail_stale_jobs_marks_old_generating_jobs_failed_and_leaves_fresh_ones_alone()
     test_process_one_happy_path_writes_ready_with_every_generation_field()
+    test_process_one_does_not_resurrect_a_stale_reclaimed_job_to_ready()
     test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises()
     test_main_once_with_nothing_queued_prints_a_quiet_prefixed_line()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
