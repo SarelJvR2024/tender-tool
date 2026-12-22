@@ -717,6 +717,48 @@ def test_safe_update_alert_carries_company_id():
         check(ctx.get("company_id") == "c-safe-update", f"the alert carries the upload's own company_id ({ctx})")
 
 
+def test_fail_upload_does_not_resurrect_a_row_that_moved_on():
+    print("5e. fail_upload(): does not overwrite a row that was already reclaimed and "
+          "successfully extracted by another invocation (Finding 615)")
+    # Same shape as Finding 607 (this file's own sibling job-queue bridges'
+    # completion writes, and this very file's own "extracted" PATCH in
+    # process_upload()), just for the OTHER outcome: fail_upload() had no
+    # status filter at all, unlike release_upload()'s PATCH (status=eq.
+    # extracting). A slow-but-alive worker whose row was reclaimed by a
+    # concurrent stale-reclaim sweep, re-queued, re-claimed and successfully
+    # extracted before this worker's own process_upload() finally hits an
+    # exception used to have this write silently flip the already-successful
+    # row back to 'extraction_failed'.
+    db = MemoryDb({})
+    db.tables["cv_uploads"] = [
+        {"id": "moved-on", "company_id": "c1", "person_id": "p1", "status": "extracted",
+         "extraction_error": None, "extraction_completed_at": "2026-12-22T00:00:00+00:00"},
+        {"id": "still-extracting", "company_id": "c2", "person_id": "p2", "status": "extracting"},
+    ]
+    alerts = []
+    real_request, real_record = x.supabase_request, x.system_alerts.record
+    x.supabase_request = db.request
+    x.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        x.fail_upload("u", "k", {"id": "moved-on", "company_id": "c1", "person_id": "p1"},
+                      "AI extraction hit an unexpected error")
+        x.fail_upload("u", "k", {"id": "still-extracting", "company_id": "c2", "person_id": "p2"},
+                      "AI extraction hit an unexpected error")
+    finally:
+        x.supabase_request = real_request
+        x.system_alerts.record = real_record
+    rows = {r["id"]: r for r in db.tables["cv_uploads"]}
+    check(rows["moved-on"]["status"] == "extracted", f"a row already extracted elsewhere is left untouched, "
+          f"not resurrected back to extraction_failed ({rows['moved-on']})")
+    check(rows["still-extracting"]["status"] == "extraction_failed", "a row genuinely still extracting IS "
+          f"correctly marked failed (negative control) ({rows['still-extracting']})")
+    check(any(a[0][0] == "cv_extract" and "no longer 'extracting'" in a[0][1]
+              and (a[1].get("context") or {}).get("cv_upload_id") == "moved-on" for a in alerts),
+          f"the skipped overwrite is reported as its own alert naming the upload ({alerts})")
+    check(not any((a[1].get("context") or {}).get("cv_upload_id") == "still-extracting" for a in alerts),
+          f"the genuinely-failed row raises no such alert ({alerts})")
+
+
 def test_ocr(docx_path, tmp):
     """EXPERIMENTAL OCR path (engine/ocr/scan_ocr.py). Needs tesseract; skipped
     (stated, not silently) where it isn't installed."""
@@ -851,6 +893,7 @@ def main():
         test_fail_stale_uploads_alerts_carry_company_id()
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
         test_safe_update_alert_carries_company_id()
+        test_fail_upload_does_not_resurrect_a_row_that_moved_on()
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
