@@ -146,6 +146,27 @@ def fetch_document(url, timeout=DOWNLOAD_TIMEOUT):
         return None, None, f"could not download document: {e}"
 
 
+# QA pass, 2026-12-22 (discovery rotation, Finding 617): client.upload()/
+# client.insert() each wrap their own urlopen() call in `except
+# urllib.error.HTTPError` only (company_profiles.RestClient's own _req()
+# and upload() methods) - a genuine connection-level failure (a dropped
+# connection, DNS hiccup, read timeout: urllib.error.URLError, OSError,
+# TimeoutError, never an HTTPError since no HTTP response was ever
+# received) is not an HTTPError and is never converted to the RuntimeError
+# this file's own two call sites below actually catch. Confirmed reachable
+# directly: a simulated connection reset during upload() propagated
+# straight out of download_for_releases(), uncaught, before the SECOND
+# release's own document was ever even attempted - exactly the "one bad
+# link must not take out the whole run" failure this module's own
+# docstring promises to prevent, left open on the one failure mode that
+# never produces an HTTP response at all. Caught here (not in the shared
+# RestClient, which other scripts also depend on and this module's own
+# convention - see opportunity_requirements.py's _storage_download()
+# docstring - is to avoid widening a shared file's edit footprint) by
+# treating these the same as the RuntimeError already handled.
+_CONNECTION_ERRORS = (RuntimeError, urllib.error.URLError, TimeoutError, OSError)
+
+
 def storage_path(release_key_, source, document_title, url, digest):
     name = _slug(document_title or os.path.basename(url.split("?")[0]) or "document", "document")
     # No file extension assumed - kept exactly as the source names it (some
@@ -247,7 +268,7 @@ def download_for_releases(releases, client, timeout=DOWNLOAD_TIMEOUT, log=print)
                 path = storage_path(key, source, title, url, digest)
                 try:
                     client.upload(BUCKET, path, data, content_type)
-                except RuntimeError as e:
+                except _CONNECTION_ERRORS as e:
                     row.update({"status": "failed", "error": f"upload failed: {e}"})
                     summary["failed"] += 1
                     summary["failures"].append({"release_key": key, "buyer": r.get("buyer"),
@@ -260,7 +281,7 @@ def download_for_releases(releases, client, timeout=DOWNLOAD_TIMEOUT, log=print)
                     log(f"  stored  {key} - {title or url}  ({len(data):,} bytes -> {BUCKET}/{path})")
             try:
                 client.insert(TABLE, row)
-            except RuntimeError as e:
+            except _CONNECTION_ERRORS as e:
                 if "23505" in str(e) or "duplicate key value violates unique constraint" in str(e):
                     # A duplicate from a concurrent run losing the unique-constraint
                     # race is not a reason to fail this run - the other run's row
