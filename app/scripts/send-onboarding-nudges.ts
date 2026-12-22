@@ -151,16 +151,33 @@ export async function runVaultKickstart(supabase: SupabaseService, appUrl: strin
   const candidates = vaultKickstartCandidates((data ?? []) as unknown as VaultKickstartCompanyRow[]);
   let sent = 0;
   for (const { company, vaultDocsOnFile } of candidates) {
-    const recipients = await lifecycleRecipients(supabase, company.id);
-    sent += await sendToRecipients(
-      supabase,
-      recipients,
-      company.id,
-      "nudge_vault_kickstart",
-      (userId) => `nudge-vault-kickstart-${company.id}-${userId}`,
-      appUrl,
-      (unsubscribeUrl) => nudgeVaultKickstartEmail({ companyName: company.legal_name || "Your company", vaultDocsOnFile, appUrl, unsubscribeUrl })
-    );
+    // QA pass, 2026-12-22 (notify rotation, Finding 616): this loop body had
+    // no try/catch at all, unlike every sibling sender script's own
+    // per-candidate loop. lifecycleRecipients()/unsubscribeUrlFor() each
+    // catch their OWN RPC error, but sendNotification()'s own
+    // claim_notification/record_notification_sent calls do not - a genuine
+    // network failure (not a resolved {error}, an actual rejected promise)
+    // on just one company propagated straight out of this loop, losing
+    // every OTHER candidate company's vault-kickstart nudge that run. Worse
+    // here than in most sibling scripts: main() below calls this function,
+    // then runFirstTender()/runTrialDay7()/runTrialExpiring48h()/
+    // runTrialExpired() in sequence with no isolation between them either -
+    // an uncaught crash here previously took out all 4 other nudge types for
+    // the whole run, not just the rest of this one.
+    try {
+      const recipients = await lifecycleRecipients(supabase, company.id);
+      sent += await sendToRecipients(
+        supabase,
+        recipients,
+        company.id,
+        "nudge_vault_kickstart",
+        (userId) => `nudge-vault-kickstart-${company.id}-${userId}`,
+        appUrl,
+        (unsubscribeUrl) => nudgeVaultKickstartEmail({ companyName: company.legal_name || "Your company", vaultDocsOnFile, appUrl, unsubscribeUrl })
+      );
+    } catch (e) {
+      console.error(`nudge-vault-kickstart: failed for company ${company.id}`, e);
+    }
   }
   return { sent, candidates: candidates.length };
 }
@@ -178,16 +195,23 @@ export async function runFirstTender(supabase: SupabaseService, appUrl: string):
   const candidates = firstTenderCandidates((companyRows ?? []) as FirstTenderCompanyRow[], companyIdsWithAPack);
   let sent = 0;
   for (const company of candidates) {
-    const recipients = await lifecycleRecipients(supabase, company.id);
-    sent += await sendToRecipients(
-      supabase,
-      recipients,
-      company.id,
-      "nudge_first_tender",
-      (userId) => `nudge-first-tender-${company.id}-${userId}`,
-      appUrl,
-      (unsubscribeUrl) => nudgeFirstTenderEmail({ companyName: company.legal_name || "Your company", appUrl, unsubscribeUrl })
-    );
+    // Same shape as runVaultKickstart()'s own fix above (Finding 616) - one
+    // company's genuinely-rejected RPC call must not lose every other
+    // candidate's nudge.
+    try {
+      const recipients = await lifecycleRecipients(supabase, company.id);
+      sent += await sendToRecipients(
+        supabase,
+        recipients,
+        company.id,
+        "nudge_first_tender",
+        (userId) => `nudge-first-tender-${company.id}-${userId}`,
+        appUrl,
+        (unsubscribeUrl) => nudgeFirstTenderEmail({ companyName: company.legal_name || "Your company", appUrl, unsubscribeUrl })
+      );
+    } catch (e) {
+      console.error(`nudge-first-tender: failed for company ${company.id}`, e);
+    }
   }
   return { sent, candidates: candidates.length };
 }
@@ -226,18 +250,27 @@ async function runTrialDay7(supabase: SupabaseService, appUrl: string, rows: (Tr
   const candidates = trialDay7Candidates(rows, daysUntil);
   let sent = 0;
   for (const sub of candidates) {
-    const recipients = await lifecycleRecipients(supabase, sub.company_id);
-    const companyName = sub.legal_name || "Your company";
-    const packsBuiltSoFar = packCountByCompany.get(sub.company_id) ?? 0;
-    sent += await sendToRecipients(
-      supabase,
-      recipients,
-      sub.company_id,
-      "trial_day_7_milestone",
-      (userId) => `trial-day-7-${sub.company_id}-${userId}`,
-      appUrl,
-      (unsubscribeUrl) => trialDay7MilestoneEmail({ companyName, trialEndsAt: sub.trial_ends_at!, packsBuiltSoFar, appUrl, unsubscribeUrl })
-    );
+    // Same shape as runVaultKickstart()'s own fix above (Finding 616) - this
+    // one matters especially: trialDay7Candidates() is an exact-day match
+    // (daysUntil(trial_ends_at) === 7), not a retried window, so a company
+    // that hit this uncaught crash on its one qualifying day would never
+    // get the trial_day_7_milestone nudge at all, with no retry tomorrow.
+    try {
+      const recipients = await lifecycleRecipients(supabase, sub.company_id);
+      const companyName = sub.legal_name || "Your company";
+      const packsBuiltSoFar = packCountByCompany.get(sub.company_id) ?? 0;
+      sent += await sendToRecipients(
+        supabase,
+        recipients,
+        sub.company_id,
+        "trial_day_7_milestone",
+        (userId) => `trial-day-7-${sub.company_id}-${userId}`,
+        appUrl,
+        (unsubscribeUrl) => trialDay7MilestoneEmail({ companyName, trialEndsAt: sub.trial_ends_at!, packsBuiltSoFar, appUrl, unsubscribeUrl })
+      );
+    } catch (e) {
+      console.error(`trial-day-7: failed for company ${sub.company_id}`, e);
+    }
   }
   return { sent, candidates: candidates.length };
 }
@@ -246,17 +279,22 @@ async function runTrialExpiring48h(supabase: SupabaseService, appUrl: string, ro
   const candidates = trialExpiringCandidates(rows);
   let sent = 0;
   for (const sub of candidates) {
-    const recipients = await lifecycleRecipients(supabase, sub.company_id);
-    const companyName = sub.legal_name || "Your company";
-    sent += await sendToRecipients(
-      supabase,
-      recipients,
-      sub.company_id,
-      "trial_expiring_48h",
-      (userId) => `trial-expiring-48h-${sub.company_id}-${userId}`,
-      appUrl,
-      (unsubscribeUrl) => trialExpiring48hEmail({ companyName, trialEndsAt: sub.trial_ends_at!, appUrl, unsubscribeUrl })
-    );
+    // Same shape as runVaultKickstart()'s own fix above (Finding 616).
+    try {
+      const recipients = await lifecycleRecipients(supabase, sub.company_id);
+      const companyName = sub.legal_name || "Your company";
+      sent += await sendToRecipients(
+        supabase,
+        recipients,
+        sub.company_id,
+        "trial_expiring_48h",
+        (userId) => `trial-expiring-48h-${sub.company_id}-${userId}`,
+        appUrl,
+        (unsubscribeUrl) => trialExpiring48hEmail({ companyName, trialEndsAt: sub.trial_ends_at!, appUrl, unsubscribeUrl })
+      );
+    } catch (e) {
+      console.error(`trial-expiring-48h: failed for company ${sub.company_id}`, e);
+    }
   }
   return { sent, candidates: candidates.length };
 }
@@ -265,17 +303,22 @@ async function runTrialExpired(supabase: SupabaseService, appUrl: string, rows: 
   const candidates = trialExpiredCandidates(rows);
   let sent = 0;
   for (const sub of candidates) {
-    const recipients = await lifecycleRecipients(supabase, sub.company_id);
-    const companyName = sub.legal_name || "Your company";
-    sent += await sendToRecipients(
-      supabase,
-      recipients,
-      sub.company_id,
-      "trial_expired",
-      (userId) => `trial-expired-${sub.company_id}-${userId}`,
-      appUrl,
-      (unsubscribeUrl) => trialExpiredEmail({ companyName, appUrl, unsubscribeUrl })
-    );
+    // Same shape as runVaultKickstart()'s own fix above (Finding 616).
+    try {
+      const recipients = await lifecycleRecipients(supabase, sub.company_id);
+      const companyName = sub.legal_name || "Your company";
+      sent += await sendToRecipients(
+        supabase,
+        recipients,
+        sub.company_id,
+        "trial_expired",
+        (userId) => `trial-expired-${sub.company_id}-${userId}`,
+        appUrl,
+        (unsubscribeUrl) => trialExpiredEmail({ companyName, appUrl, unsubscribeUrl })
+      );
+    } catch (e) {
+      console.error(`trial-expired: failed for company ${sub.company_id}`, e);
+    }
   }
   return { sent, candidates: candidates.length };
 }
