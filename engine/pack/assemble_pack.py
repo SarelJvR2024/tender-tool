@@ -355,6 +355,28 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
             fill_financial.main(financial_tpl, pack_yaml, financial_out)
         except ValueError as e:
             financial_out, financial_note = None, f"fill_financial.py refused: {e}"
+        except Exception as e:
+            # Finding 621 (standing QA/robustness review, SANRAL pack rotation,
+            # 37th lap): a corrupted/unreadable financial_tpl - a truncated
+            # upload, a wrong file saved with a .xlsm extension, a genuinely
+            # bad zip - raised straight through fill_financial.main()'s own
+            # `Workbook(tpl)` (sanral_fill.py: `zipfile.ZipFile(path)`) as a
+            # raw zipfile.BadZipFile, not a ValueError, and this `except
+            # ValueError` alone let it propagate straight out of
+            # build_submission_pack() - losing the ENTIRE pack build (the
+            # already-filled Technical workbook, Form B reports, A-Forms,
+            # authority letter, vault docs, CVs) over a problem confined to
+            # one optional, independently-degradable section. Same
+            # degrade-not-crash contract this function already gives the
+            # financial-PRINT step right below (print_financial.export's own
+            # `except Exception`) and the "no blank Financial workbook on
+            # file" branch above - same bug class as Finding 574/562/586 (PRs
+            # #499/#471/#527, still open/unmerged) in this file (an unguarded
+            # step could lose the whole SANRAL pack).
+            financial_out = None
+            financial_note = (f"fill_financial.py could not read this Financial Submission workbook "
+                              f"({type(e).__name__}: {e}) - it may be corrupted or incomplete; upload a "
+                              "working copy for this tender. The rest of the pack is unaffected.")
         if financial_out and financial_hours_capture:
             cap = os.path.join(work_dir, "financial_capture.yaml")
             yaml.safe_dump(financial_hours_capture, open(cap, "w"), sort_keys=False)
