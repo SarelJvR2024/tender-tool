@@ -100,8 +100,34 @@ def release_upload(url, key, upload):
 
 
 def fail_upload(url, key, upload, reason):
-    supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{upload['id']}", {
+    # QA pass, 2026-12-22 (worker/job-queue rotation, 40th lap, Finding 620):
+    # this write used to have no status filter at all - unlike claim_upload()'s
+    # own claiming PATCH (status=eq.classification_requested) and
+    # release_upload()'s own PATCH (status=eq.classifying). The identical bug
+    # class as Finding 615 (engine/cv/extract_cv_fields.py's own fail_upload(),
+    # a true sibling file - an independent instance of the same gap, never
+    # fixed here). A classification whose own result-write (POST) already
+    # succeeded can have its upload row self-healed to 'classified' by a
+    # DIFFERENT invocation's fail_stale_uploads() sweep (see that function's
+    # own self-heal branch above) WHILE this worker's own subsequent write is
+    # still in flight; if that write then fails for any other reason, this
+    # function silently overwrote the already-'classified' row back to
+    # 'classification_failed' with a misleading "upload again" reason, even
+    # though a real, already-linked result exists in onboarding_document_results
+    # - producing the exact "shown as both to-review and couldn't-be-read at
+    # once" inconsistency fail_stale_uploads()'s own self-heal comment warns
+    # about. Conditioning this write on the row still being 'classifying' means
+    # it only ever changes a row that is genuinely still this worker's own job.
+    updated = supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{upload['id']}&status=eq.classifying", {
         "status": "classification_failed", "classification_error": reason, "classification_completed_at": _now_iso()})
+    if not updated:
+        system_alerts.record("onboarding_scan", f"Onboarding classification for onboarding_upload {upload['id']} "
+                                                 f"failed ({reason}), but the upload row was no longer 'classifying' "
+                                                 "when this worker tried to mark it failed - most likely a "
+                                                 "stale-reclaim sweep already self-healed it to 'classified' (its "
+                                                 "result exists) or another worker already resolved it. Not "
+                                                 "overwritten; check it by hand.", "error",
+                             context={"onboarding_upload_id": upload["id"], "company_id": upload.get("company_id")})
 
 
 def fail_stale_uploads(url, key, now=None):
