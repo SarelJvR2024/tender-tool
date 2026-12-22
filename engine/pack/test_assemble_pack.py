@@ -26,14 +26,18 @@ import os
 import shutil
 import sys
 import tempfile
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, os.path.join(HERE, "..", "cv"))
+sys.path.insert(0, os.path.join(HERE, "..", "pack_generator"))
 import assemble_pack as ap  # noqa: E402
+import harness_pack as hp  # noqa: E402
 
 TECH_WORKBOOK = os.path.join(HERE, "..", "..", "templates", "samples", "R.334-030-2025.1F_ran.xlsm")
+ROOT = os.path.join(HERE, "..", "..")
 
 FAILS = []
 
@@ -181,11 +185,97 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_build_submission_pack_survives_a_corrupted_financial_template():
+    print("build_submission_pack(): a corrupted/unreadable financial_tpl (a truncated upload, a wrong "
+          "file saved with a .xlsm extension) degrades the Financial section with a clear reason - it "
+          "does not lose the whole SANRAL pack")
+    # Finding 621 (standing QA/robustness review, SANRAL pack rotation, 37th
+    # lap): fill_financial.main()'s own `Workbook(tpl)` call
+    # (engine/sanral_fill.py: `zipfile.ZipFile(path)`) raises a raw
+    # zipfile.BadZipFile on a corrupted/truncated/non-zip financial_tpl - not
+    # a ValueError. build_submission_pack()'s own try/except around that
+    # call caught only ValueError, so this exception propagated straight out
+    # of build_submission_pack() uncaught, losing the ENTIRE pack build (the
+    # already-filled Technical workbook, Form B reports, A-Forms, authority
+    # letter, vault docs, CVs - everything) over a problem confined to one
+    # independently-degradable section, exactly the "no blank Financial
+    # workbook on file" case already degrades gracefully two lines above it.
+    # Full real pipeline (suggest_pack -> confirm_pack -> fill_conventional ->
+    # print_reports -> [fill_financial, the step under test] -> ... ->
+    # pdf_merge), same real templates/test-company fixtures harness_pack.py
+    # itself uses for engine/admin_harness.py --pack - confirms the real
+    # Workbook() class's real exception type, not a simulated one.
+    slug = "R.334-030-2025.1F"
+    out_dir = tempfile.mkdtemp(prefix="assemble_pack_corrupt_financial_")
+    try:
+        profile_path = os.path.join(ROOT, "config", "test_companies", "complete_co.json")
+        template = os.path.join(ROOT, "templates", "samples", f"{slug}_ran.xlsm")
+        profile = json.load(open(profile_path))
+
+        corrupt_financial = os.path.join(out_dir, f"{slug}_Financial_Submission_ran.xlsm")
+        with open(corrupt_financial, "wb") as f:
+            f.write(b"not a real zip/xlsm file - simulates a truncated or wrong upload")
+        try:
+            zipfile.ZipFile(corrupt_financial)
+            check("the corrupted fixture is a genuine bad zip (sanity check on the test fixture itself)", False)
+        except zipfile.BadZipFile:
+            pass  # confirmed: this is the same failure a real Workbook(tpl) call hits
+
+        pack_path, _ = hp.auto_confirm(template, profile_path, os.path.join(out_dir, "data_pack"))
+        vault_dir = os.path.join(out_dir, "vault")
+        os.makedirs(vault_dir)
+        vault = {}
+        for i, (key, expiry) in enumerate(sorted(hp.SYNTHETIC_VAULT["complete_co"].items())):
+            ext = ".png" if i == 0 else ".pdf"
+            vault[key] = {"path": hp._synthetic_doc(os.path.join(vault_dir, key + ext), f"complete_co: {key}"),
+                          "expiry": expiry}
+        pack = json.load(open(os.path.join(out_dir, "data_pack", "pack_suggestions.json")))
+        import yaml
+        pack_full = yaml.safe_load(open(pack_path))
+        cvs = {}
+        for kp in pack_full["key_persons"]:
+            idx = int(kp["person"].split("_")[1])
+            _, pdf, _ = hp.generate_cv.generate(profile_path, idx, os.path.join(out_dir, "cvs", kp["position"]),
+                                                "sanral_keyperson", "summary",
+                                                os.path.join(out_dir, "data_pack", "pack_suggestions.json"),
+                                                kp["position"])
+            cvs[kp["position"]] = {"path": pdf, "person": pack_full["people"][kp["person"]]["name"],
+                                   "source": "generated, tender-specific"}
+
+        try:
+            pdf, manifest = ap.build_submission_pack(
+                profile=profile, pack_yaml=pack_path, technical_tpl=template,
+                forms_dir=os.path.join(ROOT, "templates", "forms", slug), tender=hp.tender_facts(slug),
+                work_dir=os.path.join(out_dir, "pack"), financial_tpl=corrupt_financial,
+                vault_docs=vault, cv_docs=cvs, subcontracting_plan=hp.TENDER_B7.get(slug))
+        except Exception as e:
+            check(f"build_submission_pack() does not crash on a corrupted financial_tpl "
+                  f"(raised {type(e).__name__} instead - the whole pack would be lost)", False, str(e))
+            return
+
+        check("the technical pack PDF was still produced despite the corrupted Financial workbook",
+              os.path.exists(pdf))
+        check("manifest['outputs']['financial_xlsm'] is None - the corrupted workbook was not silently used",
+              manifest["outputs"]["financial_xlsm"] is None)
+        fin_omitted = {o["title"]: o["reason"] for o in manifest["financial"]["omitted"]}
+        fin_reason = next((r for t, r in fin_omitted.items() if "Financial Submission workbook" in t), None)
+        check("Envelope 2's own manifest lists the Financial workbook as omitted, with a real, specific reason "
+              "(not silently dropped, not a generic worker-crash message)",
+              fin_reason is not None and "BadZipFile" in fin_reason, fin_reason)
+        tech_omitted = {o["title"]: o["reason"] for o in manifest["omitted"]}
+        c24_reason = next((r for t, r in tech_omitted.items() if "Form C2.4 FIN" in t), None)
+        check("the Technical envelope's own Form C2.4 FIN copy is also cleanly omitted with the same real reason",
+              c24_reason is not None and "BadZipFile" in c24_reason, c24_reason)
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_build_submission_pack_survives_a_corrupted_financial_template()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
