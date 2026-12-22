@@ -181,11 +181,74 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_to_pdf_office_branch_survives_a_copy_failure_instead_of_crashing_the_whole_build():
+    print("_to_pdf(): a transient shutil.copy() failure converting one vault/CV Word file "
+          "is reported as this function's own (None, reason) contract, not an uncaught crash")
+    # Finding 612 (build_general_pack.py's own to_pdf()) found this exact shape in the
+    # general-pack engine's explicit sibling converter; this function's own OFFICE_EXT
+    # branch - described in the module docstring as following "the same rules" - had the
+    # byte-for-byte identical gap, never fixed: shutil.copy() ran with no try/except at
+    # all, so a disk-full/permission error copying ANY one vault document or CV into the
+    # conversion work_dir crashed build_submission_pack() itself, discarding every other
+    # already-built section (outer cover, letter, A-Forms, earlier vault docs, earlier
+    # CVs) instead of just marking that one item "could not be included" like every other
+    # section already does via sec()'s own omitted_reason.
+    src_dir = tempfile.mkdtemp(prefix="assemble_topdf_src_")
+    work_dir = tempfile.mkdtemp(prefix="assemble_topdf_work_")
+    try:
+        docx_path = os.path.join(src_dir, "vault_upload.docx")
+        with open(docx_path, "wb") as f:
+            f.write(b"not a real docx, just needs the right extension for this branch")
+
+        real_copy = shutil.copy
+
+        def raising_copy(src, dst):
+            raise OSError(28, "No space left on device")
+
+        ap.shutil.copy = raising_copy
+        try:
+            pdf, reason = ap._to_pdf(docx_path, work_dir)
+        except Exception as e:
+            check("a copy failure converting a Word file is reported, not raised uncaught",
+                  False, f"{type(e).__name__}: {e}")
+            pdf, reason = None, None
+        else:
+            check("a copy failure converting a Word file is reported, not raised uncaught",
+                  pdf is None and reason is not None, (pdf, reason))
+        finally:
+            ap.shutil.copy = real_copy
+    finally:
+        shutil.rmtree(src_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+def test_to_pdf_office_branch_still_converts_a_real_word_file_on_the_success_path():
+    print("_to_pdf(): the fix only wraps the copy/convert call - a genuinely convertible "
+          "Word file must still come back as a real PDF, unaffected")
+    docx = __import__("docx")
+    src_dir = tempfile.mkdtemp(prefix="assemble_topdf_ok_src_")
+    work_dir = tempfile.mkdtemp(prefix="assemble_topdf_ok_work_")
+    try:
+        docx_path = os.path.join(src_dir, "real.docx")
+        doc = docx.Document()
+        doc.add_paragraph("A real, convertible Word document.")
+        doc.save(docx_path)
+
+        pdf, reason = ap._to_pdf(docx_path, work_dir)
+        check("a genuinely convertible .docx still converts to a real PDF with no reason",
+              pdf is not None and reason is None and os.path.exists(pdf), (pdf, reason))
+    finally:
+        shutil.rmtree(src_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_to_pdf_office_branch_survives_a_copy_failure_instead_of_crashing_the_whole_build()
+    test_to_pdf_office_branch_still_converts_a_real_word_file_on_the_success_path()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
