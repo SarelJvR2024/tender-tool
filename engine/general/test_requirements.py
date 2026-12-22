@@ -384,6 +384,37 @@ REAL_BULLETIN_EXCERPT = """
 """
 
 
+def check_extract_requirements_isolates_a_bad_document_read():
+    print("Finding 619: extract_requirements()'s own per-document read loop had no isolation at all - "
+          "one document's unexpected read failure used to discard every OTHER document's already-successful read")
+    with tempfile.TemporaryDirectory() as d:
+        p1 = os.path.join(d, "doc1.txt")
+        with open(p1, "wb") as f:
+            f.write(b"Real, readable text for the first document - padded well past the OCR-fallback "
+                     b"minimum length so it is never itself flagged as too short to read.")
+        p2 = os.path.join(d, "doc2.doc")
+        with open(p2, "wb") as f:
+            f.write(b"fake legacy .doc bytes - never actually opened, convert_with_soffice is monkeypatched below")
+
+        real_convert = req.convert_with_soffice
+
+        def raising_convert(*a, **kw):
+            raise OSError("simulated: cannot allocate memory to spawn the LibreOffice subprocess")
+        req.convert_with_soffice = raising_convert
+        try:
+            manifest = req.extract_requirements([p1, p2], work_dir=tempfile.mkdtemp(prefix="tt_req_test_619_"))
+        finally:
+            req.convert_with_soffice = real_convert
+
+        by_name = {x["name"]: x for x in manifest["documents"]}
+        check("both documents are still present in the manifest", set(by_name) == {"doc1.txt", "doc2.doc"}, set(by_name))
+        check("the first, unrelated document's own text is NOT discarded", by_name["doc1.txt"]["chars"] > 0,
+              by_name["doc1.txt"])
+        check("the second document is flagged unreadable, naming the real exception, not silently blank",
+              bool(by_name["doc2.doc"]["unreadable"]) and "OSError" in by_name["doc2.doc"]["unreadable"],
+              by_name["doc2.doc"].get("unreadable"))
+
+
 def check_combined_bulletin_detection():
     print("Finding 42: is_combined_bulletin() - a real multi-tender bulletin is detected, a single tender's own text is not")
     check("the real bulletin excerpt (3 rows) is detected as a combined bulletin",
@@ -592,6 +623,7 @@ def main():
     check_zip_decompression_bomb_is_capped()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
+    check_extract_requirements_isolates_a_bad_document_read()
 
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
