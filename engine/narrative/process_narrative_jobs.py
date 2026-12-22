@@ -345,13 +345,51 @@ def process_one(url, key, job, out_dir):
         # Not this job's fault - revert to 'requested' so it's picked up
         # again once the worker is actually configured, same reasoning as
         # extract_cv_fields.py's own SetupError handling.
-        supabase_request(url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}",
-                         {"status": "requested"})
+        #
+        # QA pass, 2026-12-22 (worker/job-queue rotation, Finding 613): this
+        # revert used to have no status filter at all, unlike claim_job()'s
+        # own claiming PATCH (status=eq.requested) and fail_stale_jobs()'s own
+        # mark-failed PATCH (status=eq.generating) - both of which only ever
+        # act while the row is still in the exact state they expect.
+        # extract_cv_fields.py's own sibling handling (release_upload(), which
+        # this comment has always claimed to match) already conditions its
+        # equivalent revert on status=eq.extracting; this one never did. A job
+        # that legitimately runs past STALE_AFTER_MINUTES while this worker is
+        # still alive (not crashed - just slow) can have its row flipped to
+        # 'failed' by a DIFFERENT invocation's fail_stale_jobs() sweep while
+        # this one is still working - and this write then silently
+        # resurrected that terminal 'failed' row straight back to 'requested'
+        # with no filter at all, discarding the stale-reclaim alert and its
+        # real error_message, and putting an already-handled job back in the
+        # live queue for a second, duplicate generation pass. Conditioning
+        # this write the same way the claim already is means it only succeeds
+        # while the row is still genuinely ours; an empty result means
+        # something else already changed it, which is itself alert-worthy,
+        # not silently overwritten.
+        if not supabase_request(url, key, "PATCH",
+                                f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
+                                {"status": "requested"}):
+            system_alerts.record("narrative", f"Narrative job {job['id']} hit a setup problem ({e}) but its row "
+                                               "was no longer 'generating' when this worker gave up - most likely "
+                                               "a stale-reclaim sweep already marked it failed while this worker "
+                                               "was still working. Left as-is rather than re-queuing an "
+                                               "already-handled job.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id")})
         raise
     except TransientError as e:
-        supabase_request(url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}",
-                         {"status": "requested"})
-        print(f"Transient error on job {job['id']}, requeued: {e}", file=sys.stderr)
+        if not supabase_request(url, key, "PATCH",
+                                f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
+                                {"status": "requested"}):
+            system_alerts.record("narrative", f"Narrative job {job['id']} hit a transient problem ({e}) but its "
+                                               "row was no longer 'generating' when this worker gave up - most "
+                                               "likely a stale-reclaim sweep already marked it failed while this "
+                                               "worker was still working. Left as-is rather than re-queuing an "
+                                               "already-handled job.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id")})
+        else:
+            print(f"Transient error on job {job['id']}, requeued: {e}", file=sys.stderr)
     except GenerationFailed as e:
         # generate_narrative.py's own messages are already written to be
         # customer-safe, plain sentences ("The AI service rejected this

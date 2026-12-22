@@ -313,6 +313,67 @@ def test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_a
           raised is True)
 
 
+def test_process_one_transient_and_setup_error_do_not_resurrect_a_job_a_concurrent_stale_sweep_already_failed():
+    """Finding 613 (worker/job-queue rotation): the SetupError/TransientError
+    revert-to-'requested' writes used to have no status filter at all, unlike
+    claim_job()'s own claiming PATCH and extract_cv_fields.py's sibling
+    release_upload() (which this file's own comment has always claimed to
+    match but never actually did). If a job legitimately runs past
+    STALE_AFTER_MINUTES while this worker is still alive, a DIFFERENT
+    invocation's fail_stale_jobs() sweep can mark the row 'failed' with a
+    real error_message while this worker is still working - and the old,
+    unfiltered revert then silently overwrote that terminal 'failed' status
+    back to 'requested' regardless, resurrecting an already-handled job into
+    the live queue for a second, duplicate generation pass. Simulates the
+    race directly: build_context() both mutates the row to 'failed' (as if a
+    concurrent stale sweep just ran) and raises, modelling the two events
+    landing in that order."""
+    def _run(exc_cls):
+        db = FakeDB({"narrative_documents": [{"id": "job-1", "status": "requested"}]})
+        original_db, original_build_context = pnj.supabase_request, pnj.build_context
+        pnj.supabase_request = db
+
+        def _raise_after_concurrent_stale_failure(*a, **k):
+            for row in db.tables["narrative_documents"]:
+                if row["id"] == "job-1":
+                    row.update({"status": "failed",
+                                "error_message": "The general engine stopped mid-job - nothing was produced.",
+                                "completed_at": "EARLIER"})
+            raise exc_cls("boom")
+
+        pnj.build_context = _raise_after_concurrent_stale_failure
+        try:
+            raised = False
+            try:
+                pnj.process_one("url", "key", {"id": "job-1", "company_id": "c1", "tender_id": "t1",
+                                                "kind": "methodology", "style_length": "standard",
+                                                "style_detail": "detailed", "style_visual": "structured"}, "/tmp")
+            except exc_cls:
+                raised = True
+        finally:
+            pnj.supabase_request, pnj.build_context = original_db, original_build_context
+        return db.tables["narrative_documents"][0], raised
+
+    del ALERTS[:]
+    row, raised = _run(pnj.TransientError)
+    check("TransientError does NOT resurrect a concurrently-failed row to 'requested'",
+          row["status"] == "failed", row["status"])
+    check("...and the real stale-sweep error_message survives, not overwritten",
+          row["error_message"] == "The general engine stopped mid-job - nothing was produced.")
+    check("...and does not raise out of process_one (the loop must carry on this cycle)", raised is False)
+    check("...and the conflict is alerted, not silently discarded",
+          any("no longer 'generating'" in a["p_message"] for a in ALERTS))
+
+    del ALERTS[:]
+    row, raised = _run(pnj.SetupError)
+    check("SetupError also does NOT resurrect a concurrently-failed row to 'requested'",
+          row["status"] == "failed", row["status"])
+    check("...but DOES still raise out of process_one (aborts the rest of this poll's batch on purpose)",
+          raised is True)
+    check("...and the conflict is alerted here too",
+          any("no longer 'generating'" in a["p_message"] for a in ALERTS))
+
+
 def test_load_key_people_computes_years_experience_from_graduation_date():
     today = datetime.date.today()
     graduated = today.replace(year=today.year - 10)
@@ -585,6 +646,7 @@ def main():
     test_fail_stale_jobs_marks_old_generating_jobs_failed_and_leaves_fresh_ones_alone()
     test_process_one_happy_path_writes_ready_with_every_generation_field()
     test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises()
+    test_process_one_transient_and_setup_error_do_not_resurrect_a_job_a_concurrent_stale_sweep_already_failed()
     test_main_once_with_nothing_queued_prints_a_quiet_prefixed_line()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_poll_once_still_propagates_setup_error()
