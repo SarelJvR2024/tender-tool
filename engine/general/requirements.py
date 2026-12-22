@@ -1312,7 +1312,28 @@ def extract_requirements(paths, work_dir=None, source_label=None, keep_text=Fals
     the tender row being processed)."""
     own_tmp = work_dir is None
     work_dir = work_dir or tempfile.mkdtemp(prefix="tt_req_")
-    docs = [read_document(d, work_dir) for d in collect_documents(paths, work_dir)]
+    # Standing QA/robustness review, Finding 619: read_document() already
+    # degrades gracefully for every format branch it recognizes (pdf/docx/
+    # doc/txt each set doc["unreadable"] on a bad document instead of
+    # raising) - but this call itself, over every document in the tender,
+    # had no isolation at all. A .doc whose LibreOffice conversion raises
+    # something other than the two types convert_with_soffice() already
+    # catches internally (TimeoutExpired/FileNotFoundError - a real OSError
+    # spawning the subprocess under resource pressure is not one of them),
+    # or any other genuinely unexpected failure reading one document, used
+    # to propagate straight out of this list comprehension, discarding
+    # every OTHER document's already-successful read and failing the whole
+    # tender's extraction - exactly the "one bad item never fails the
+    # batch" shape this rotation has already closed in 20+ other pipelines,
+    # just never applied to this one, central, every-tender call site.
+    docs = []
+    for d in collect_documents(paths, work_dir):
+        try:
+            docs.append(read_document(d, work_dir))
+        except Exception as e:
+            d["unreadable"] = f"could not be read: {type(e).__name__}: {e}"
+            d["text"] = ""
+            docs.append(d)
     for d in docs:
         d["is_bulletin"] = (not d.get("unreadable")) and is_combined_bulletin(d.get("text"))
     # Finding 42: a bulletin's facts belong to whichever tender its own row is
