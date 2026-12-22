@@ -513,6 +513,74 @@ def test_process_upload_setup_error_releases_and_reraises_but_transient_error_re
     check("...but DOES raise out of process_upload", raised is True)
 
 
+def test_process_upload_does_not_resurrect_an_already_classified_row_to_failed():
+    print("process_upload(): a row whose result was already written and the row already moved to "
+          "'classified' - by a concurrent stale-reclaim self-heal while THIS worker was still finishing "
+          "its own write - is not silently flipped back to 'classification_failed' by this worker's own "
+          "fail_upload() call")
+    # QA pass, 2026-12-22 (worker/job-queue rotation, 40th lap, Finding 620):
+    # fail_upload() had no status filter at all - unlike claim_upload()'s own
+    # claiming PATCH (status=eq.classification_requested) and release_upload()'s
+    # own PATCH (status=eq.classifying). The identical bug class as Finding 615
+    # (engine/cv/extract_cv_fields.py's own fail_upload(), a true sibling file -
+    # this is a second, independent instance, never fixed here). Concretely:
+    # process_upload()'s own POST (write the onboarding_document_results row)
+    # can succeed, and a DIFFERENT invocation's fail_stale_uploads() sweep can
+    # then self-heal this exact row to 'classified' (it sees 'classifying' past
+    # the cutoff, finds the just-written result, and legitimately marks it
+    # classified) WHILE this worker's own subsequent PATCH (the one that would
+    # have marked it classified itself) instead raises (a transient Supabase
+    # error) - landing in the generic `except Exception` handler below, which
+    # calls fail_upload(). Before this fix, that unconditional PATCH silently
+    # overwrote the already-'classified' row back to 'classification_failed',
+    # with a misleading "upload this file again" reason - producing exactly
+    # the UI inconsistency fail_stale_uploads()'s own self-heal comment warns
+    # about: the SAME document shown as both "to review" (the real, already-
+    # produced, already-linked result) and "couldn't be read" at once.
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
+                 "status": "classification_requested"}])
+
+    def fake_extract(*a, **k):
+        return (
+            {"document_kind": "cidb_certificate", "document_kind_reason": "heading match", "fields": {"grade": "7CE"}},
+            ["a warning"],
+            {"text_method": "native", "source_pages": 2, "source_text_chars": 400, "model": "claude-x", "usage": {}},
+        )
+
+    real_patch = db.__call__
+
+    def patch_that_resurrects_then_fails(url, key, method, path, body=None):
+        if method == "PATCH" and path.startswith("onboarding_uploads") and (body or {}).get("status") == "classified":
+            # Models the concurrent stale-reclaim sweep's own self-heal
+            # winning the race right before this worker's own PATCH runs.
+            db.tables["onboarding_uploads"][0]["status"] = "classified"
+            db.tables["onboarding_uploads"][0]["classification_error"] = None
+            raise RuntimeError("simulated transient Supabase failure on this worker's own PATCH")
+        return real_patch(url, key, method, path, body)
+
+    alerts = []
+    original_db, original_download, original_extract, original_record = (
+        poj.supabase_request, poj.storage_download, cd.extract_from_file, poj.system_alerts.record)
+    poj.supabase_request = patch_that_resurrects_then_fails
+    poj.storage_download = lambda *a, **k: None
+    cd.extract_from_file = fake_extract
+    poj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = poj.process_upload("url", "key", db.tables["onboarding_uploads"][0], client_factory=lambda: object())
+    finally:
+        (poj.supabase_request, poj.storage_download, cd.extract_from_file, poj.system_alerts.record) = (
+            original_db, original_download, original_extract, original_record)
+
+    check("process_upload still returns True (handled, not a crash)", result is True)
+    row = db.tables["onboarding_uploads"][0]
+    check("the row stays 'classified' (the real outcome), not resurrected to 'classification_failed'",
+          row["status"] == "classified", row)
+    check("the real result row is still linked, not orphaned by a wrongly-failed upload row",
+          len(db.tables.get("onboarding_document_results", [])) == 1, db.tables.get("onboarding_document_results"))
+    check("an alert names the row as no longer 'classifying' when this worker tried to fail it, not silently lost",
+          any("no longer 'classifying'" in a[1] for a, kw in alerts), alerts)
+
+
 def test_process_upload_classification_failed_marks_the_row_failed_without_raising():
     db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
                  "status": "classification_requested"}])
@@ -631,6 +699,7 @@ def main():
     test_process_upload_happy_path_writes_classified_with_every_result_field()
     test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly()
     test_process_upload_classification_failed_marks_the_row_failed_without_raising()
+    test_process_upload_does_not_resurrect_an_already_classified_row_to_failed()
     test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
