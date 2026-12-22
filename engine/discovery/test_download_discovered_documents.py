@@ -69,6 +69,7 @@ import os
 import sys
 import tempfile
 import threading
+import urllib.error
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -417,6 +418,80 @@ def main():
     check("case 10: no system_alerts entry fires for the benign duplicate race",
           len(ALERTS) == 0, ALERTS)
     fake7.stop()
+
+    # --- case 11: a genuine connection-level failure (never an HTTPError -
+    # no HTTP response was ever received) during upload() must not take out
+    # the whole run either, same as case 9's own insert-side proof
+    # (Finding 617) -------------------------------------------------------
+    class FailingUploadClient:
+        """Wraps a real client; upload() raises the given connection-level
+        exception on its FIRST call only (the only document in this test's
+        first release), passes every later call straight through
+        unchanged."""
+        def __init__(self, inner, exc):
+            self._inner, self._exc, self._calls = inner, exc, 0
+
+        def select(self, *a, **kw):
+            return self._inner.select(*a, **kw)
+
+        def upload(self, *a, **kw):
+            self._calls += 1
+            if self._calls == 1:
+                raise self._exc
+            return self._inner.upload(*a, **kw)
+
+        def insert(self, *a, **kw):
+            return self._inner.insert(*a, **kw)
+
+    fake8 = Fake()
+    client8 = company_profiles.RestClient(fake8.url, "test-key")
+    conn_fail_client = FailingUploadClient(client8, urllib.error.URLError("Connection reset by peer"))
+    ALERTS.clear()
+    summary9 = ddd.download_for_releases(
+        [{"ocid": "ocds-conn-fail", "contract_number": "RFQ-11/2026", "buyer": "City of Cape Town",
+          "title": "Connection failure case", "source": "capetown_procurement",
+          "documents": [{"url": url_a, "title": "Notice.pdf"}]},
+         {"ocid": "ocds-conn-fail-sibling", "contract_number": "RFQ-12/2026", "buyer": "City of Cape Town",
+          "title": "Sibling release, same run", "source": "capetown_procurement",
+          "documents": [{"url": url_b, "title": "Book1.xlsx"}]}],
+        conn_fail_client)
+    check("case 11: a connection-level upload failure (URLError, no HTTP response) does not crash "
+          "download_for_releases() - it is reported like any other failure",
+          summary9["failed"] == 1 and summary9["downloaded"] == 1, summary9)
+    check("case 11: the OTHER release in the SAME run is still fully processed, not skipped",
+          any(f["document_url"] == url_a for f in summary9["failures"])
+          and not any(f["document_url"] == url_b for f in summary9["failures"]),
+          summary9["failures"])
+    check("case 11: the connection error's own message reaches `failures`, not swallowed",
+          any(f["document_url"] == url_a and "Connection reset by peer" in f["error"] for f in summary9["failures"]),
+          summary9["failures"])
+    fake8.stop()
+
+    # --- case 12: the identical connection-level shape on insert() (the
+    # gap confirmed reachable live: company_profiles.RestClient._req() only
+    # ever converts urllib.error.HTTPError to RuntimeError - a dropped
+    # connection or timeout during insert() is neither, and this file's own
+    # call site used to catch RuntimeError alone) ---------------------------
+    fake9 = Fake()
+    client9 = company_profiles.RestClient(fake9.url, "test-key")
+    conn_fail_insert_client = FailingInsertClient(client9, url_a, "placeholder")
+    conn_fail_insert_client.insert = lambda table, row, _c=client9, _u=url_a: (
+        (_ for _ in ()).throw(TimeoutError("timed out")) if row.get("document_url") == _u else _c.insert(table, row))
+    ALERTS.clear()
+    summary10 = ddd.download_for_releases(
+        [{"ocid": "ocds-conn-fail-2", "contract_number": "RFQ-13/2026", "buyer": "City of Cape Town",
+          "title": "Insert timeout case", "source": "capetown_procurement",
+          "documents": [{"url": url_a, "title": "Notice.pdf"}]},
+         {"ocid": "ocds-conn-fail-2-sibling", "contract_number": "RFQ-14/2026", "buyer": "City of Cape Town",
+          "title": "Sibling release, same run", "source": "capetown_procurement",
+          "documents": [{"url": url_b, "title": "Book1.xlsx"}]}],
+        conn_fail_insert_client)
+    check("case 12: a connection-level insert failure (TimeoutError, no HTTP response) does not crash "
+          "download_for_releases() either",
+          summary10["failed"] == 1, summary10)
+    check("case 12: the OTHER release in the SAME run is still fully processed",
+          not any(f["document_url"] == url_b for f in summary10["failures"]), summary10["failures"])
+    fake9.stop()
 
     print(f"\n{len(FAILS)} failure(s)" if FAILS else "\nAll checks passed.")
     if FAILS:
