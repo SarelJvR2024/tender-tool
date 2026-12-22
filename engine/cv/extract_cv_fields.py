@@ -842,8 +842,29 @@ def release_upload(url, key, upload):
 
 
 def fail_upload(url, key, upload, reason):
-    supabase_request(url, key, "PATCH", f"cv_uploads?id=eq.{upload['id']}", {
+    # QA pass, 2026-12-22 (CV/intake rotation, Finding 615): this write used to
+    # have no status filter at all - unlike claim_upload()'s own claiming PATCH
+    # (status=eq.extraction_requested) and release_upload()'s own PATCH
+    # (status=eq.extracting). An extraction that legitimately runs past
+    # STALE_AFTER_MINUTES while this worker is still alive (not crashed - just
+    # slow) can have its row reclaimed by a DIFFERENT invocation's
+    # fail_stale_uploads() sweep, re-queued, re-claimed and successfully
+    # extracted (status 'extracted') before this original, slow worker's own
+    # process_upload() finally hits an exception and calls this function - at
+    # which point this write silently overwrote the already-successful row
+    # back to 'extraction_failed' with a misleading "upload again" reason, even
+    # though a real result already exists in cv_extraction_results. Conditioning
+    # this write on the row still being 'extracting' means it only ever changes
+    # a row that is genuinely still this worker's own job.
+    updated = supabase_request(url, key, "PATCH", f"cv_uploads?id=eq.{upload['id']}&status=eq.extracting", {
         "status": "extraction_failed", "extraction_error": reason, "extraction_completed_at": _now_iso()})
+    if not updated:
+        system_alerts.record("cv_extract", f"CV extraction for cv_upload {upload['id']} failed ({reason}), but the "
+                                           "upload row was no longer 'extracting' when this worker tried to mark it "
+                                           "failed - most likely a stale-reclaim sweep already reclaimed it and a "
+                                           "later attempt succeeded. Not overwritten; check it by hand.", "error",
+                             context={"cv_upload_id": upload["id"], "company_id": upload.get("company_id"),
+                                      "person_id": upload.get("person_id")})
 
 
 def fail_stale_uploads(url, key, now=None):
