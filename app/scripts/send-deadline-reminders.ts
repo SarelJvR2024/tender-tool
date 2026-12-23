@@ -113,21 +113,40 @@ export async function processDeadlineReminderCandidates(
     });
 
     for (const email of recipients) {
-      const result = await sendTransactionalEmail({ to: email, subject, html, text });
-      if (result.status === "sent") sent++;
-      else console.log(`  ${result.status} -> ${email} (${contractLabel})`);
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: `deadline-reminder-${tender.id}-${companyId}-${threshold}-${email}`,
-        p_notification_type: "deadline_reminder",
-        p_recipient_email: email,
-        p_company_id: companyId,
-        p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: result.status,
-        p_resend_id: result.status === "sent" ? result.resendId : null,
-        p_error: result.status === "failed" ? result.error : null,
-      });
-      if (logError) console.error("record_notification_sent failed for deadline_reminder", logError);
+      // Found this lap (standing solution-architect review, notify
+      // rotation): record_deadline_reminder_sent() above is a ONE-TIME-EVER
+      // claim per (tender, company, threshold) - SHARED across every one
+      // of this company's own recipients, not claimed per recipient. One
+      // recipient's own record_notification_sent() call throwing (the same
+      // genuine supabase-js network-rejection fact every sibling isolation
+      // fix in this file's area already relies on) used to abort this
+      // whole loop, so every OTHER recipient never even got
+      // sendTransactionalEmail() called - not a missing audit-log row, a
+      // real missed deadline-reminder email, permanently: the claim above
+      // is already spent, so nothing will ever retry it for this
+      // tender/company/threshold. Same shape as
+      // engine/notify/send_pack_ready_email.py's own per-recipient
+      // record_notification_sent() isolation (found 2026-11-05), never
+      // propagated to this TypeScript sibling until now.
+      try {
+        const result = await sendTransactionalEmail({ to: email, subject, html, text });
+        if (result.status === "sent") sent++;
+        else console.log(`  ${result.status} -> ${email} (${contractLabel})`);
+        const { error: logError } = await supabase.rpc("record_notification_sent", {
+          p_idempotency_key: `deadline-reminder-${tender.id}-${companyId}-${threshold}-${email}`,
+          p_notification_type: "deadline_reminder",
+          p_recipient_email: email,
+          p_company_id: companyId,
+          p_tender_id: tender.id,
+          p_subject: subject,
+          p_status: result.status,
+          p_resend_id: result.status === "sent" ? result.resendId : null,
+          p_error: result.status === "failed" ? result.error : null,
+        });
+        if (logError) console.error("record_notification_sent failed for deadline_reminder", logError);
+      } catch (e) {
+        console.error(`deadline-reminder send/log failed for recipient ${email} (tender ${tender.id}, company ${companyId}) - the claim is already spent, other recipients still attempted`, e);
+      }
     }
   }
 

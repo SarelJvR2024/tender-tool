@@ -7,7 +7,7 @@
 // own filterCancelledTenders() in send-deadline-reminders.ts - reusing
 // tendersWithCancellationNotice() (lib/deadlineReminders.ts) unchanged.
 import { describe, expect, it, vi } from "vitest";
-import { filterCancelledTenders } from "./send-returnables-digest.ts";
+import { filterCancelledTenders, sendReturnablesDigestToRecipients } from "./send-returnables-digest.ts";
 import { POSTGREST_PAGE_SIZE } from "../lib/supabasePaging.ts";
 import type { ReturnablesWindowCandidate } from "../lib/returnablesDigestCandidates.ts";
 
@@ -104,5 +104,58 @@ describe("filterCancelledTenders (send-returnables-digest)", () => {
     await filterCancelledTenders(supabase as never, candidates);
 
     expect(from).toHaveBeenCalledWith("tender_watched_documents");
+  });
+});
+
+// Real bug found this lap (standing solution-architect review, notify
+// rotation): the idempotencyKey this function is always called with
+// (`returnables-digest-<tender>-<company>`, claimed by main() immediately
+// before calling this function) is a ONE-TIME-EVER token per tender/company
+// pair - this file's own header is explicit that it "fires at most ONCE
+// EVER" - shared across every one of that company's own recipients, not
+// claimed per recipient. Before this fix, one recipient's own
+// record_notification_sent() call throwing (the same genuine supabase-js
+// network-rejection fact every sibling isolation fix this window relies
+// on) aborted this whole loop, so every recipient AFTER the failing one
+// never even got sendTransactionalEmail() called - not a missing
+// audit-log row, a real missed "missing mandatory returnable" nudge,
+// permanently (the claim is already spent, nothing will ever retry it for
+// this tender/company pair). Same shape as
+// engine/notify/send_pack_ready_email.py's own per-recipient
+// record_notification_sent() isolation (found 2026-11-05) - never
+// propagated to this TypeScript sibling until now.
+describe("sendReturnablesDigestToRecipients", () => {
+  it("still sends to the next recipient when one recipient's own record_notification_sent() call throws", async () => {
+    const calls: { name: string; params: Record<string, unknown> }[] = [];
+    const rpc = vi.fn(async (name: string, params: Record<string, unknown>) => {
+      calls.push({ name, params });
+      if (name === "record_notification_sent") {
+        if (params.p_recipient_email === "a@reviewer-civils.co.za") throw new Error("ECONNRESET");
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const supabase = { rpc } as unknown as { rpc: typeof rpc };
+
+    const sent = await sendReturnablesDigestToRecipients(
+      supabase as never,
+      ["a@reviewer-civils.co.za", "b@reviewer-civils.co.za"],
+      { subject: "Missing returnable", html: "<p>...</p>", text: "..." },
+      "returnables-digest-tender-1-company-1",
+      "company-1",
+      "tender-1",
+      "N.007-030-2026/1F",
+    );
+
+    // The real bug: recipient b never got sendTransactionalEmail() or
+    // record_notification_sent() called at all.
+    const loggedForB = calls.filter((c) => c.name === "record_notification_sent" && c.params.p_recipient_email === "b@reviewer-civils.co.za");
+    expect(loggedForB.length).toBe(1);
+    // Not asserting the returned `sent` count here - sendTransactionalEmail()
+    // is the real, unmocked Resend client in this test file; its own real
+    // success/failure is not what this regression test is about. The
+    // load-bearing assertion above is that recipient b was genuinely
+    // attempted at all - the real pre-fix bug was that it never was.
+    void sent;
   });
 });

@@ -181,6 +181,66 @@ describe("processComplianceDigestForCompany", () => {
     expect(result.dryRunRow?.status).toBe("Skipped (no recipients)");
   });
 
+  // Real bug found this lap (standing solution-architect review, notify
+  // rotation): claim_notification() above claims each compliance item
+  // ONCE, per company - shared across every one of that company's own
+  // recipients, not claimed per recipient. Once claimed, that item's own
+  // 30/14/7-day threshold reminder can never be claimed again, by this or
+  // any future run. Before this fix, the nested record_notification_sent()
+  // loop below had no per-call isolation at all: one (recipient, item)
+  // pair's own record_notification_sent() call throwing (the same genuine
+  // supabase-js network-rejection fact this file's own sibling fixes -
+  // Findings 592/597/609/590 - already rely on) aborted the ENTIRE
+  // recipients loop outright, so the next recipient never even got
+  // sendTransactionalEmail() called - not a missing audit-log row, a real
+  // missed compliance-expiry email, permanently (every item here is
+  // already claimed, nothing will ever retry it). Same shape as
+  // engine/notify/send_pack_ready_email.py's own per-recipient
+  // record_notification_sent() isolation (found 2026-11-05) - never
+  // propagated to this TypeScript sibling until now.
+  it("still sends to the next recipient and logs the next claimed item when one record_notification_sent() call throws", async () => {
+    const calls: RpcCall[] = [];
+    const rpc = vi.fn(async (name: string, params: Record<string, unknown>) => {
+      calls.push({ name, params });
+      if (name === "company_notification_recipients") {
+        return { data: [{ email: "a@reviewer-civils.co.za", daily_digest_opt_in: true }, { email: "b@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      }
+      if (name === "claim_notification") return { data: true, error: null };
+      if (name === "record_notification_sent") {
+        if (params.p_recipient_email === "a@reviewer-civils.co.za" && params.p_idempotency_key === "compliance-digest-company-1-sars_tax_pin-30") {
+          throw new Error("ECONNRESET");
+        }
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const supabase = { rpc } as unknown as { rpc: typeof rpc };
+
+    const twoCandidates = [candidate(), candidate({ itemKey: "coida_cidb_expiry", threshold: 14, item: { ...candidate().item, label: "CIDB Grade 6GB" } })];
+    const result = await processComplianceDigestForCompany(supabase as never, company, twoCandidates, "https://app.example", {
+      dryRun: false,
+      testRecipient: null,
+    });
+
+    // The real bug: recipient b never got sendTransactionalEmail() called,
+    // and recipient a's own SECOND claimed item was never logged either -
+    // both silently dropped, permanently (both items already claimed).
+    const loggedForB = calls.filter((c) => c.name === "record_notification_sent" && c.params.p_recipient_email === "b@reviewer-civils.co.za");
+    const secondItemForA = calls.filter(
+      (c) => c.name === "record_notification_sent" && c.params.p_recipient_email === "a@reviewer-civils.co.za" && c.params.p_idempotency_key === "compliance-digest-company-1-coida_cidb_expiry-14",
+    );
+    expect(loggedForB.length).toBe(2); // one per claimed item
+    expect(secondItemForA.length).toBe(1);
+    // Not asserting result.sent here - sendTransactionalEmail() is the
+    // real, unmocked Resend client in this test file (see every other
+    // test in this file); its own real success/failure is not what this
+    // regression test is about. The load-bearing assertions are the two
+    // above: recipient b, and recipient a's second item, were both
+    // genuinely attempted at all - the real pre-fix bug was that they
+    // never were.
+    void result;
+  });
+
   // Finding 347: --test-recipient is documented (lib/senderCliArgs.ts's own
   // header) as safe specifically because "using the real key here would
   // permanently burn that one-time claim, and the real recipient would
