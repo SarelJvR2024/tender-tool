@@ -76,7 +76,7 @@ sys.path.insert(0, os.path.join(ENGINE, "cv"))
 sys.path.insert(0, os.path.join(ENGINE, "ocr"))
 
 from poll_loop import system_alerts  # noqa: E402
-from requirements import docx_text, pdf_text, convert_with_soffice  # noqa: E402
+from requirements import docx_text, pdf_text_or_error, convert_with_soffice  # noqa: E402
 import scan_ocr  # noqa: E402  (EXPERIMENTAL - docs/specs/OCR-Evaluation.md)
 # Reused outright, not re-implemented: the CV pipeline's own SA-ID redaction,
 # quote-verification, date normalisation and digit/text helpers.
@@ -228,7 +228,22 @@ def read_document_text(path, work_dir):
         return {"text": text, "method": method, "pages": pages, "empty_pages": empty_pages,
                 "verify_text": text, "native_text": "", "ocr": ocr}
     if ext == "pdf":
-        raw = pdf_text(path)
+        # Finding 629 (sibling of engine/cv/extract_cv_fields.py's own fix -
+        # this file's own docstring above already says the pdftotext/docx/OCR
+        # machinery here is "the same, imported, code"): the lossy
+        # `pdf_text()` wrapper used to discard pdftotext's own specific reason
+        # for a file it couldn't open AT ALL (truncated download, an HTML
+        # error page saved as .pdf, a password-protected PDF, a not-really-
+        # a-PDF) and returned "" instead - silently overwritten a few lines
+        # below by assess_text_quality()'s generic MIN_TEXT_CHARS message, a
+        # wrong "most likely a scan" guess that also falsely claims OCR was
+        # tried (page_texts ends up empty here, so the empty_pages/OCR branch
+        # just below never runs at all for this file).
+        raw, pdf_open_error = pdf_text_or_error(path)
+        if pdf_open_error:
+            raise ClassificationFailed(
+                f"This PDF could not be read ({pdf_open_error}). Upload the original Word/PDF export, "
+                "or file it manually.")
         page_texts = raw.split("\f")
         if page_texts and not page_texts[-1].strip():
             page_texts = page_texts[:-1]
