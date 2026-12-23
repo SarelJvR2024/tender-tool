@@ -138,6 +138,77 @@ describe("processDiscoveredTenderCompany", () => {
     expect(result.dryRunRow?.status).toBe("Skipped (no opted-in recipients)");
   });
 
+  // Real bug found this lap (standing solution-architect review, notify
+  // rotation): claim_notification() above claims each discovered
+  // opportunity ROW once, per company - shared across every one of that
+  // company's own recipients, not claimed per recipient. Once claimed,
+  // that opportunity can never be claimed again, by this or any future
+  // run. Before this fix, the nested record_notification_sent() loop below
+  // had no per-call isolation at all: one (recipient, row) pair's own
+  // record_notification_sent() call throwing (the same genuine supabase-js
+  // network-rejection fact this file's own sibling fixes - Findings
+  // 592/597/609/590 - already rely on) aborted the ENTIRE recipients loop
+  // outright, so the next recipient never even got sendTransactionalEmail()
+  // called - not a missing audit-log row, a real missed "new tenders
+  // discovered" email, permanently (every row here is already claimed,
+  // nothing will ever retry it). Same shape as
+  // engine/notify/send_pack_ready_email.py's own per-recipient
+  // record_notification_sent() isolation (found 2026-11-05) - never
+  // propagated to this TypeScript sibling until now.
+  it("still sends to the next recipient and logs the next claimed row when one record_notification_sent() call throws", async () => {
+    const calls: Call[] = [];
+    const cursors: Record<string, number> = {};
+    const rpc = (name: string, params: Record<string, unknown>) => {
+      calls.push({ name, kind: "rpc", params });
+      if (name === "company_notification_recipients") {
+        return Promise.resolve({
+          data: [
+            { email: "a@reviewer-civils.co.za", daily_digest_opt_in: true },
+            { email: "b@reviewer-civils.co.za", daily_digest_opt_in: true },
+          ],
+          error: null,
+        });
+      }
+      if (name === "claim_notification") return Promise.resolve({ data: true, error: null });
+      if (name === "record_notification_sent") {
+        if (params.p_recipient_email === "a@reviewer-civils.co.za" && params.p_idempotency_key === "discovered-tender-opp-1") {
+          throw new Error("ECONNRESET");
+        }
+        const i = cursors.record_notification_sent ?? 0;
+        cursors.record_notification_sent = i + 1;
+        return Promise.resolve({ data: null, error: null });
+      }
+      return Promise.resolve({ data: null, error: null });
+    };
+    const from = () => makeBuilder({ legal_name: "Reviewer Civils (Pty) Ltd" });
+    const supabase = { rpc, from, calls } as unknown as { rpc: typeof rpc; from: typeof from; calls: Call[] };
+
+    const result = await processDiscoveredTenderCompany(
+      supabase as never,
+      "company-1",
+      [row({ id: "opp-1" }), row({ id: "opp-2" })],
+      "https://app.example",
+      { dryRun: false, testRecipient: null },
+    );
+
+    // The real bug: recipient b never got sendTransactionalEmail() called,
+    // and recipient a's own SECOND claimed row was never logged either -
+    // both silently dropped, permanently (both rows already claimed).
+    const loggedForB = calls.filter((c) => c.name === "record_notification_sent" && c.params?.p_recipient_email === "b@reviewer-civils.co.za");
+    const secondRowForA = calls.filter(
+      (c) => c.name === "record_notification_sent" && c.params?.p_recipient_email === "a@reviewer-civils.co.za" && c.params?.p_idempotency_key === "discovered-tender-opp-2",
+    );
+    expect(loggedForB.length).toBe(2); // one per claimed row
+    expect(secondRowForA.length).toBe(1);
+    // Not asserting result.sent here - sendTransactionalEmail() is the
+    // real, unmocked Resend client in this test file; its own real
+    // success/failure is not what this regression test is about. The
+    // load-bearing assertions are the two above: recipient b, and
+    // recipient a's second row, were both genuinely attempted at all -
+    // the real pre-fix bug was that they never were.
+    void result;
+  });
+
   // Finding 347: --test-recipient is documented (lib/senderCliArgs.ts's own
   // header) as safe specifically because "using the real key here would
   // permanently burn that one-time claim, and the real recipient would

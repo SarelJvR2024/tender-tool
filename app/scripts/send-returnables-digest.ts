@@ -118,6 +118,62 @@ export async function filterCancelledTenders(
   return candidates.filter((c) => !cancelledTenderIds.has(c.tender.id));
 }
 
+/**
+ * Sends one already-rendered, already-claimed returnables nudge to every
+ * one of a tender/company pair's own recipients, each recipient isolated
+ * from the others.
+ *
+ * Real bug found this lap (standing solution-architect review, notify
+ * rotation): `claim_notification()` (main()'s own caller, immediately
+ * above) is a ONE-TIME-EVER claim per tender/company pair - this file's own
+ * header is explicit that it "fires at most ONCE EVER", shared across every
+ * one of that company's own recipients, not claimed per recipient. Before
+ * this fix, the loop below had no per-recipient isolation at all: one
+ * recipient's own `record_notification_sent()` call throwing (the same
+ * genuine supabase-js network-rejection fact every sibling isolation fix
+ * this window relies on) aborted the whole loop, so every recipient AFTER
+ * the failing one never even got `sendTransactionalEmail()` called - not a
+ * missing audit-log row, a real missed "missing mandatory returnable"
+ * nudge, permanently (the claim above is already spent, nothing will ever
+ * retry it for this tender/company pair). Same shape as
+ * engine/notify/send_pack_ready_email.py's own per-recipient
+ * record_notification_sent() isolation (found 2026-11-05) - never
+ * propagated to this TypeScript sibling until now.
+ */
+export async function sendReturnablesDigestToRecipients(
+  supabase: SupabaseService,
+  recipients: string[],
+  email: { subject: string; html: string; text: string },
+  idempotencyKey: string,
+  companyId: string,
+  tenderId: string,
+  contractLabel: string,
+): Promise<number> {
+  let sent = 0;
+  for (const to of recipients) {
+    try {
+      const sendResult = await sendTransactionalEmail({ to, subject: email.subject, html: email.html, text: email.text });
+      if (sendResult.status === "sent") sent++;
+      else console.log(`  ${sendResult.status} -> ${to} (${contractLabel})`);
+      const { error: logError } = await supabase.rpc("record_notification_sent", {
+        p_idempotency_key: idempotencyKey,
+        p_notification_type: NOTIFICATION_TYPE,
+        p_recipient_email: to,
+        p_company_id: companyId,
+        p_tender_id: tenderId,
+        p_subject: email.subject,
+        p_status: sendResult.status,
+        p_resend_id: sendResult.status === "sent" ? sendResult.resendId : null,
+        p_error: sendResult.status === "failed" ? sendResult.error : null,
+      });
+      if (logError) console.error("record_notification_sent failed for returnables_digest", logError);
+    } catch (e) {
+      console.error(`returnables digest send/log failed for recipient ${to} (tender ${tenderId}, company ${companyId}) - the claim is already spent, other recipients still attempted`, e);
+    }
+  }
+  return sent;
+}
+
 async function main() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -245,23 +301,7 @@ async function main() {
       continue;
     }
 
-    for (const email of recipients) {
-      const sendResult = await sendTransactionalEmail({ to: email, subject, html, text });
-      if (sendResult.status === "sent") sent++;
-      else console.log(`  ${sendResult.status} -> ${email} (${contractLabel})`);
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: NOTIFICATION_TYPE,
-        p_recipient_email: email,
-        p_company_id: companyId,
-        p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: sendResult.status,
-        p_resend_id: sendResult.status === "sent" ? sendResult.resendId : null,
-        p_error: sendResult.status === "failed" ? sendResult.error : null,
-      });
-      if (logError) console.error("record_notification_sent failed for returnables_digest", logError);
-    }
+    sent += await sendReturnablesDigestToRecipients(supabase, recipients, { subject, html, text }, idempotencyKey, companyId, tender.id, contractLabel);
   }
 
   console.log(

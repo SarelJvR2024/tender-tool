@@ -84,6 +84,52 @@ describe("processDeadlineReminderCandidates", () => {
 
     expect(result).toEqual({ sent: 0, skippedAlreadySent: 1, skippedNoMembers: 0 });
   });
+
+  // Real bug found this lap (standing solution-architect review, notify
+  // rotation): record_deadline_reminder_sent() above is a ONE-TIME-EVER
+  // claim per (tender, company, threshold) - shared across every one of
+  // that company's own recipients, not claimed per recipient. Once it's
+  // claimed, this tender/company/threshold reminder can never be claimed
+  // again, by this or any future run. Before this fix, the recipients loop
+  // below had no per-recipient isolation at all: one recipient's own
+  // record_notification_sent() call throwing (the same genuine
+  // supabase-js network-rejection fact this file's own sibling fixes
+  // - Findings 592/597/609/590 - already rely on) aborted the loop outright,
+  // so every recipient after the failing one never even got
+  // sendTransactionalEmail() called - not a missing audit-log row, a real
+  // missed deadline-reminder email, permanently (the claim is already
+  // spent, nothing will ever retry it). Same shape as
+  // engine/notify/send_pack_ready_email.py's own per-recipient
+  // record_notification_sent() isolation (found 2026-11-05) - never
+  // propagated to this TypeScript sibling.
+  it("still sends to every other recipient when one recipient's own record_notification_sent() call throws", async () => {
+    const calls: RpcCall[] = [];
+    const rpc = vi.fn(async (name: string, params: Record<string, unknown>) => {
+      calls.push({ name, params });
+      if (name === "company_notification_recipients") {
+        return { data: [{ email: "a@reviewer-civils.co.za" }, { email: "b@reviewer-civils.co.za" }], error: null };
+      }
+      if (name === "record_deadline_reminder_sent") return { data: true, error: null };
+      if (name === "record_notification_sent") {
+        if (params.p_recipient_email === "a@reviewer-civils.co.za") throw new Error("ECONNRESET");
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const supabase = { rpc } as unknown as { rpc: typeof rpc };
+
+    const result = await processDeadlineReminderCandidates(supabase as never, [candidate()], "https://app.example");
+
+    // The real bug: recipient b's own send/log was never even attempted.
+    const sentToB = calls.filter((c) => c.name === "record_notification_sent" && c.params.p_recipient_email === "b@reviewer-civils.co.za");
+    expect(sentToB.length).toBe(1);
+    // Not asserting result.sent here - sendTransactionalEmail() is the
+    // real, unmocked Resend client in this test file; its own real
+    // success/failure is not what this regression test is about. The
+    // load-bearing assertion above is that recipient b was genuinely
+    // attempted at all - the real pre-fix bug was that it never was.
+    void result;
+  });
 });
 
 // QA finding (2026-11-12): nothing ever clears/marks stale tenders.closing_date

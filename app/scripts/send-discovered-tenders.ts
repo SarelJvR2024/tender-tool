@@ -166,21 +166,41 @@ export async function processDiscoveredTenderCompany(
     else console.log(`  ${result.status} -> ${email} (company ${companyId})`);
 
     for (const row of claimedRows) {
+      // Found this lap (standing solution-architect review, notify
+      // rotation): claim_notification() above is a ONE-TIME-EVER claim
+      // per discovered opportunity ROW - SHARED across every one of this
+      // company's own recipients, not claimed per recipient. One
+      // (recipient, row) pair's own record_notification_sent() call
+      // throwing (the same genuine supabase-js network-rejection fact
+      // every sibling isolation fix in this area already relies on) used
+      // to abort this entire double loop, so every recipient AFTER the
+      // failing one never even got sendTransactionalEmail() called - not
+      // a missing audit-log row, a real missed "new tenders discovered"
+      // email, permanently (every row here is already claimed, nothing
+      // will ever retry it). Same shape as
+      // engine/notify/send_pack_ready_email.py's own per-recipient
+      // record_notification_sent() isolation (found 2026-11-05), never
+      // propagated to this TypeScript sibling until now.
       const realKey = discoveredTenderIdempotencyKey(row.id);
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
+      const idempotencyKey = testRecipient ? testIdempotencyKey(realKey) : realKey;
+      try {
         // A test-recipient send uses a DIFFERENT key so it never burns the
         // real one-time claim the real recipient still needs later.
-        p_idempotency_key: testRecipient ? testIdempotencyKey(realKey) : realKey,
-        p_notification_type: "discovered_tenders_digest",
-        p_recipient_email: email,
-        p_company_id: companyId,
-        p_tender_id: null, // discovered_opportunities.id is not a tenders.id - no FK target to log against
-        p_subject: subject,
-        p_status: result.status,
-        p_resend_id: result.status === "sent" ? result.resendId : null,
-        p_error: result.status === "failed" ? result.error : null,
-      });
-      if (logError) console.error(`record_notification_sent failed for discovered_tenders_digest (opportunity ${row.id})`, logError);
+        const { error: logError } = await supabase.rpc("record_notification_sent", {
+          p_idempotency_key: idempotencyKey,
+          p_notification_type: "discovered_tenders_digest",
+          p_recipient_email: email,
+          p_company_id: companyId,
+          p_tender_id: null, // discovered_opportunities.id is not a tenders.id - no FK target to log against
+          p_subject: subject,
+          p_status: result.status,
+          p_resend_id: result.status === "sent" ? result.resendId : null,
+          p_error: result.status === "failed" ? result.error : null,
+        });
+        if (logError) console.error(`record_notification_sent failed for discovered_tenders_digest (opportunity ${row.id})`, logError);
+      } catch (e) {
+        console.error(`record_notification_sent threw for discovered_tenders_digest (opportunity ${row.id}) - the claim is already spent, other recipients/rows still attempted`, e);
+      }
     }
   }
 
