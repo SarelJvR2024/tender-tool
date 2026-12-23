@@ -473,7 +473,8 @@ def test_mark_delivered_items_only_marks_ids_from_confirmed_sent_digests():
     print("mark_delivered_items(): marks exactly the ids carried by the digests it's given (the caller's job "
           "in main() is to only pass digests with status=='sent' - this checks the marking itself is correct "
           "and doesn't, say, re-read or guess from anywhere else)")
-    sent_only = _digest(_delivered_downgrades=["OPP-1", "OPP-2"],
+    sent_only = _digest(_delivered_downgrades=[{"opportunity_id": "OPP-1", "downgraded_at": "2026-12-01T00:00:00Z"},
+                                               {"opportunity_id": "OPP-2", "downgraded_at": "2026-12-02T00:00:00Z"}],
                         _delivered_tender_updates=[{"company_id": "C1", "watched_document_id": "W1"}])
 
     real_from_env = sde.company_profiles.RestClient.from_env
@@ -501,7 +502,8 @@ def test_mark_delivered_items_degrades_safely_with_no_supabase_credentials():
     print("mark_delivered_items(): no NEXT_PUBLIC_SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY available this step "
           "-> never crashes, never marks anything, warns once via system_alerts (safe direction: carried again "
           "tomorrow, not silently lost)")
-    sent_only = _digest(_delivered_downgrades=["OPP-1"], _delivered_tender_updates=[])
+    sent_only = _digest(_delivered_downgrades=[{"opportunity_id": "OPP-1", "downgraded_at": "2026-12-01T00:00:00Z"}],
+                        _delivered_tender_updates=[])
     real_from_env = sde.company_profiles.RestClient.from_env
     real_dd_mark = sde.discovery_downgrades.mark_digested
     sde.company_profiles.RestClient.from_env = staticmethod(lambda: None)
@@ -524,9 +526,9 @@ def test_main_only_marks_the_digest_that_actually_sent_not_a_skipped_one():
     print("main(): end to end - a digest with no e-mail on file (skipped_no_email) must NOT have its own "
           "re-assessed-tender/tender-update ids marked digested, only the one that actually sent")
     sent_entry = _digest(email="jane@example.test", new_tenders=[{"title": "x"}],
-                         _delivered_downgrades=["OPP-SENT"])
+                         _delivered_downgrades=[{"opportunity_id": "OPP-SENT", "downgraded_at": "2026-12-01T00:00:00Z"}])
     skipped_entry = _digest(email=None, new_tenders=[{"title": "y"}],
-                            _delivered_downgrades=["OPP-SKIPPED"])
+                            _delivered_downgrades=[{"opportunity_id": "OPP-SKIPPED", "downgraded_at": "2026-12-02T00:00:00Z"}])
 
     real_urlopen = sde.urllib.request.urlopen
     real_from_env = sde.company_profiles.RestClient.from_env

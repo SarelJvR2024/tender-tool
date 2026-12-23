@@ -731,7 +731,12 @@ def build_digest_for_person(person, signals):
             # send_digest_emails.py to mark as digested only AFTER this
             # specific digest is confirmed sent - see that key's own
             # fuller comment on the tender_updates section above.
-            digest.setdefault("_delivered_downgrades", []).extend(i["opportunity_id"] for i in items)
+            # downgraded_at travels with each id (QA pass, 2026-12-23,
+            # Finding 624): mark_digested() now needs it to filter its own
+            # write against the row's current state - see that function's
+            # docstring for the stale-overwrite race it closes.
+            digest.setdefault("_delivered_downgrades", []).extend(
+                {"opportunity_id": i["opportunity_id"], "downgraded_at": i.get("downgraded_at")} for i in items)
 
     return digest
 

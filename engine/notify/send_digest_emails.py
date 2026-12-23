@@ -364,35 +364,46 @@ def mark_delivered_items(sent_digests):
     person's digest), never the silent, permanent loss the old call site
     risked. One summary alert on failure, not one per item (same "don't
     flood Sarel" rule the rest of this module already follows)."""
-    downgrade_ids = {oid for d in sent_digests for oid in d.get("_delivered_downgrades") or []}
+    # downgraded_at travels with each id now (QA pass, 2026-12-23, Finding
+    # 624) - mark_digested() needs it to avoid overwriting a row that moved
+    # on (a further re-assessment) between this digest's build and its
+    # confirmed send; see that function's own docstring. Keyed by id so the
+    # same opportunity appearing in more than one person's digest this run
+    # collapses to one entry (all read from the same build, so the value is
+    # identical either way).
+    downgrades = {}
+    for d in sent_digests:
+        for item in d.get("_delivered_downgrades") or []:
+            downgrades[item["opportunity_id"]] = item.get("downgraded_at")
     update_keys = {(u["company_id"], u["watched_document_id"])
                    for d in sent_digests for u in d.get("_delivered_tender_updates") or []}
-    if not downgrade_ids and not update_keys:
+    if not downgrades and not update_keys:
         return
 
     client = company_profiles.RestClient.from_env()
     if client is None:
-        print(f"NOTE: {len(downgrade_ids)} re-assessed tender(s) and {len(update_keys)} tender update(s) were "
+        print(f"NOTE: {len(downgrades)} re-assessed tender(s) and {len(update_keys)} tender update(s) were "
               "sent today but could not be marked as digested - NEXT_PUBLIC_SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY "
               "aren't set in this step. They'll be carried again in tomorrow's digest (a harmless duplicate), "
               "never silently lost.")
         system_alerts.record(
             "digest_send",
-            f"Sent {len(sent_digests)} digest(s) but could not mark {len(downgrade_ids)} re-assessed tender(s)/"
+            f"Sent {len(sent_digests)} digest(s) but could not mark {len(downgrades)} re-assessed tender(s)/"
             f"{len(update_keys)} tender update(s) as digested - Supabase credentials are not set for this step. "
             "They will be carried again tomorrow (safe), but this should be fixed so marking actually happens.",
             "warning",
         )
         return
 
-    if downgrade_ids:
+    if downgrades:
         try:
-            discovery_downgrades.mark_digested(client, [{"opportunity_id": oid} for oid in downgrade_ids])
-            print(f"  marked {len(downgrade_ids)} re-assessed tender(s) as digested (confirmed sent today)")
+            discovery_downgrades.mark_digested(
+                client, [{"opportunity_id": oid, "downgraded_at": at} for oid, at in downgrades.items()])
+            print(f"  marked {len(downgrades)} re-assessed tender(s) as digested (confirmed sent today)")
         except Exception as e:
-            print(f"WARNING: could not mark {len(downgrade_ids)} re-assessed tender(s) as digested ({e}) - "
+            print(f"WARNING: could not mark {len(downgrades)} re-assessed tender(s) as digested ({e}) - "
                   "they will be carried again tomorrow.")
-            system_alerts.record("digest_send", f"Could not mark {len(downgrade_ids)} re-assessed tender(s) "
+            system_alerts.record("digest_send", f"Could not mark {len(downgrades)} re-assessed tender(s) "
                                  f"as digested after a confirmed send: {type(e).__name__}: {e}", "warning")
 
     if update_keys:

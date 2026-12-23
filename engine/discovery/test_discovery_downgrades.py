@@ -122,6 +122,74 @@ def part1():
     check(watch.fan_out([TN051], [guard], seen, watch.REPORT_WORTHY_VERDICTS) == [], "next run: nothing")
 
 
+class FakeClient:
+    """Just enough of RestClient's surface for mark_digested()/pending_digest_
+    downgrades() (select/update, real PostgREST eq-filter semantics - a PATCH
+    whose filters don't all match a row updates nothing), with no Supabase or
+    Postgres at all - same approach as test_seed_supabase_opportunities.py's
+    own FakeClient for this exact "isolation/race, pure Python logic" class of
+    bug in this module."""
+
+    def __init__(self, rows):
+        self.rows = {"discovered_opportunities": rows}
+
+    def select(self, table, filters=None, order=None):
+        filters = filters or {}
+        return [r for r in self.rows.get(table, []) if all(r.get(k) == v for k, v in filters.items())]
+
+    def update(self, table, filters, body):
+        out = []
+        for r in self.rows.get(table, []):
+            if all(r.get(k) == v for k, v in filters.items()):
+                r.update(body)
+                out.append(r)
+        return out
+
+
+def part3_digest_write_race():
+    """mark_digested()'s own write race (QA pass, 2026-12-23, discovery
+    rotation, 17th lap, Finding 624): pending_digest_downgrades() reads a
+    row's downgraded_at once, at digest-BUILD time; mark_digested() is only
+    called later, after send_digest_emails.py confirms that exact digest was
+    actually sent - a real gap for a daily cron building and sending one
+    digest per company. If the SAME row's downgrade chain advances AGAIN in
+    that window (watch_new_tenders.py re-scoring it a second time before the
+    first digest's send completes - exactly what flag_update()'s own
+    docstring says a further drop does), the row's downgraded_at moves on and
+    downgrade_digested_at is reset to None by that write, precisely so
+    tomorrow's digest carries the newer event. mark_digested() filtering only
+    on `id` stamped downgrade_digested_at back on regardless, silently
+    re-suppressing a downgrade notification that was never actually sent."""
+    print("Part 3 - mark_digested()'s own write race (no Postgres needed)")
+    row = {"id": "opp-1", "company_id": "co-1", "verdict": "possible", "downgraded_from": "strong_fit",
+           "downgraded_at": "2026-12-23T08:00:00+00:00", "downgrade_cause": "profile_changed",
+           "reasons": ["(test) weaker match"], "reasons_before": ["(test) matched before"],
+           "downgrade_acknowledged_at": None, "downgrade_digested_at": None}
+    client = FakeClient([dict(row)])
+
+    items = dd.pending_digest_downgrades(client)
+    check(len(items) == 1 and items[0]["downgraded_at"] == row["downgraded_at"],
+          "digest build: the one open downgrade is read, carrying its own downgraded_at")
+    built_item = items[0]
+
+    # Concurrently (before this digest's send is confirmed and mark_digested()
+    # is called), the SAME row is re-assessed a second time - a further,
+    # later downgrade. flag_update() resets downgrade_digested_at to None.
+    live_row = client.rows["discovered_opportunities"][0]
+    live_row.update(dd.flag_update(live_row, "not_a_fit", cause="retry_after_error",
+                                   now="2026-12-23T08:30:00+00:00"))
+    check(live_row["downgraded_at"] == "2026-12-23T08:30:00+00:00" and live_row["downgrade_digested_at"] is None,
+          "concurrently: a second re-assessment moves downgraded_at on and re-opens digest-pending")
+
+    # The first digest's send is now confirmed - mark_digested() is called
+    # with the item this digest actually built (the stale downgraded_at).
+    dd.mark_digested(client, [built_item])
+    still_pending = dd.pending_digest_downgrades(client)
+    check(len(still_pending) == 1 and still_pending[0]["downgraded_at"] == "2026-12-23T08:30:00+00:00",
+          "the second, later downgrade (never actually sent in any digest) is still pending, not silently "
+          "marked as carried")
+
+
 def part2(psql):
     from test_manual_intake import Client
     import daily_digest
@@ -245,7 +313,7 @@ def part2(psql):
         sig = daily_digest.company_signals(person["company_id"], {}, [], [], [], 14, company_id=person["company_id"],
                                            tender_updates=[], reassessed_tenders=items)
         d = daily_digest.build_digest_for_person(person, sig)
-        delivered.update(d.pop("_delivered_downgrades", []))
+        delivered.update(i["opportunity_id"] for i in d.pop("_delivered_downgrades", []))
         digests[(person["name"], person["tender_role"])] = d.get("reassessed_tenders")
     for k, v in digests.items():
         print(f"    digest {k[0]} ({k[1]}): {v if not isinstance(v, list) else [(i['contract_number'], i['summary']) for i in v]}")
@@ -304,6 +372,7 @@ def part2(psql):
 
 if __name__ == "__main__":
     part1()
+    part3_digest_write_race()
     psql = os.environ.get("DOWNGRADE_PSQL")
     if psql:
         part2(psql)
