@@ -198,6 +198,36 @@ def test_failure_modes(tmp):
         x.convert_with_soffice = real_convert
 
 
+def test_corrupt_pdf_gets_its_own_specific_reason_not_a_wrong_scan_guess(tmp):
+    print("2b. a corrupt/unreadable PDF is refused with pdftotext's own reason, not a false 'scan' guess")
+    # Not a scan, not an image with no text layer at all - a file pdftotext
+    # cannot open AT ALL (truncated download, an HTML error page saved as
+    # .pdf, a password-protected PDF, "just garbage bytes" here). requirements.
+    # pdf_text_or_error() already tells these two apart with its own specific
+    # reason ("not a readable PDF - corrupt, truncated or not really a PDF");
+    # read_cv_text() called the lossy pdf_text() wrapper instead, which
+    # discards that reason and returns "" - silently replaced downstream by
+    # assess_text_quality()'s generic "too little text... most likely a scan"
+    # message, which is both the WRONG diagnosis (this was never a scan) and
+    # falsely claims OCR was tried (it never ran: page_texts ends up empty, so
+    # the whole empty_pages/OCR branch is skipped entirely for this file).
+    corrupt_pdf = os.path.join(tmp, "corrupt.pdf")
+    with open(corrupt_pdf, "wb") as f:
+        f.write(b"this is not a real pdf, just garbage bytes pretending to be one" * 5)
+    try:
+        x.read_cv_text(corrupt_pdf, tmp)
+        check(False, "corrupt PDF -> expected ExtractionFailed")
+        return
+    except x.ExtractionFailed as e:
+        msg = str(e)
+    check("corrupt" in msg.lower() or "not a readable pdf" in msg.lower(),
+          f"corrupt PDF -> pdftotext's own specific reason is shown: {msg[:140]}...")
+    check("most likely a scan" not in msg.lower(),
+          f"corrupt PDF -> NOT wrongly diagnosed as a scan: {msg[:140]}...")
+    check("ocr" not in msg.lower(),
+          f"corrupt PDF -> does NOT falsely claim OCR was tried on it: {msg[:140]}...")
+
+
 GOOD_ANSWER = {  # TEST DOUBLE: what a correct model answer for make_docx()'s CV looks like
     "document_kind": "cv", "document_kind_reason": "One engineer's CV.",
     "person": {
@@ -844,6 +874,7 @@ def main():
     try:
         docx_path = test_text_extraction(tmp)
         test_failure_modes(tmp)
+        test_corrupt_pdf_gets_its_own_specific_reason_not_a_wrong_scan_guess(tmp)
         test_validation(docx_path, tmp)
         test_llm_call()
         test_queue(docx_path, tmp)

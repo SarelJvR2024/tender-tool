@@ -124,6 +124,27 @@ def test_text_extraction(tmp):
                     "could not be read", "a .doc whose LibreOffice conversion produced a broken file")
     finally:
         cd.convert_with_soffice = real_convert
+
+    # Finding 629 (sibling of engine/cv/extract_cv_fields.py's own fix, same
+    # imported pdftotext/docx/OCR machinery per this file's own docstring): a
+    # file pdftotext can't open AT ALL (truncated download, an HTML error
+    # page saved as .pdf, a password-protected PDF - "just garbage bytes"
+    # here) used to be read via the lossy pdf_text() wrapper, which discards
+    # pdftotext's own specific reason and returns "" - silently overwritten
+    # downstream by assess_text_quality()'s generic "too little text" message,
+    # a wrong diagnosis (never a scan) for a reason a human can't act on the
+    # same way.
+    corrupt_pdf = os.path.join(tmp, "corrupt.pdf")
+    with open(corrupt_pdf, "wb") as f:
+        f.write(b"this is not a real pdf, just garbage bytes pretending to be one" * 5)
+    e = _fails_with(lambda: cd.read_document_text(corrupt_pdf, tmp))
+    msg = str(e).lower()
+    check(bool(e) and ("corrupt" in msg or "not a readable pdf" in msg),
+          f"corrupt PDF -> pdftotext's own specific reason is shown: {str(e)[:140]}...")
+    check("most likely a scan" not in msg,
+          f"corrupt PDF -> NOT wrongly diagnosed as a scan: {str(e)[:140]}...")
+    check("ocr" not in msg,
+          f"corrupt PDF -> does NOT falsely claim OCR was tried on it: {str(e)[:140]}...")
     return docx_path
 
 

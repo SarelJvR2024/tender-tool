@@ -79,7 +79,7 @@ sys.path.insert(0, os.path.join(ENGINE, "general"))
 
 from poll_loop import poll_forever, DEFAULT_INTERVAL_SECONDS, system_alerts  # noqa: E402
 from process_cv_jobs import supabase_request  # noqa: E402  (same REST helper, same env vars)
-from requirements import docx_text, pdf_text, convert_with_soffice  # noqa: E402
+from requirements import docx_text, pdf_text_or_error, convert_with_soffice  # noqa: E402
 
 PAGE = 1000  # PostgREST's own db-max-rows cap on a response with no explicit
              # limit/offset (same cap Finding 252 fixed in process_general_jobs.py's
@@ -235,7 +235,29 @@ def read_cv_text(path, work_dir):
         return {"text": text, "method": method, "pages": pages, "empty_pages": empty_pages,
                 "verify_text": text, "native_text": "", "ocr": ocr}
     if ext == "pdf":
-        raw = pdf_text(path)
+        # Finding 629: this used to call the lossy `pdf_text()` wrapper, which
+        # discards pdftotext's own specific reason for a file it couldn't open
+        # AT ALL (truncated download, an HTML error page saved as .pdf, a
+        # password-protected PDF, a not-really-a-PDF) and returns "" instead.
+        # That "" then fell straight through to assess_text_quality()'s
+        # generic MIN_TEXT_CHARS message below, silently OVERWRITING the
+        # real, specific, more actionable reason with a wrong "most likely a
+        # scan" guess - and, since page_texts ends up empty here, pages == 0,
+        # so the `if pages and len(empty_pages) == pages:` scan-detection
+        # branch a few lines down never even runs, meaning the generic
+        # message's own "(by OCR too, where it was tried)" clause is a second,
+        # independent falsehood: OCR was never attempted on this file at all.
+        # requirements.py's own read_document() already tells these two cases
+        # apart via pdf_text_or_error() for exactly this reason - this file
+        # imported the lossy wrapper instead. Same fix shape applied to the
+        # identical call in engine/onboarding/classify_documents.py's own
+        # read_document_text(), the sibling this file's own docstring already
+        # says shares this exact, imported pdftotext/docx/OCR machinery.
+        raw, pdf_open_error = pdf_text_or_error(path)
+        if pdf_open_error:
+            raise ExtractionFailed(
+                f"This PDF could not be read ({pdf_open_error}). Upload the original Word/PDF export of the CV, "
+                "or choose 'use as-is' to attach this file unchanged.")
         page_texts = raw.split("\f")
         if page_texts and not page_texts[-1].strip():
             page_texts = page_texts[:-1]
