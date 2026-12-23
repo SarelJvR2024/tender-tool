@@ -12,6 +12,7 @@ Run: python3 engine/general/test_build_general_pack.py
 """
 import os
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -161,6 +162,82 @@ def test_buyer_form_note_with_nothing_missing_has_no_extra_clause():
     check("the static by-hand promise is still there", "offered price" in note, note)
 
 
+def test_local_docs_for_survives_a_failed_doc_conversion():
+    print("Finding 626: local_docs_for()'s 'doc' branch called "
+          "req.convert_with_soffice() with no guard at all - a transient "
+          "I/O error converting ANY one legacy .doc file anywhere in the "
+          "tender's documents crashed this whole function (and the real "
+          "process_general_jobs.py run_pack() pipeline calling it), losing "
+          "every OTHER already-collected document's local-path mapping too, "
+          "the identical shape Finding 612 fixed for this same file's own "
+          "to_pdf() convert_with_soffice() call")
+    tmp = tempfile.mkdtemp()
+    src = os.path.join(tmp, "legacy.doc")
+    with open(src, "wb") as f:
+        f.write(b"placeholder legacy word content")
+    work_dir = os.path.join(tmp, "work")
+    os.makedirs(work_dir, exist_ok=True)
+
+    def raising_convert(*a, **k):
+        raise RuntimeError("simulated unexpected soffice failure")
+
+    real_convert = req.convert_with_soffice
+    req.convert_with_soffice = raising_convert
+    try:
+        out = pack.local_docs_for({}, [src], work_dir)
+    except Exception as e:
+        check("local_docs_for() must not raise on a failed doc conversion", False,
+              f"raised {type(e).__name__}: {e}")
+        out = None
+    finally:
+        req.convert_with_soffice = real_convert
+    if out is not None:
+        check("the document still maps back to its original (unconverted) path",
+              out.get("legacy.doc") == src, out)
+
+
+def test_local_docs_for_still_isolates_a_sibling_document_on_the_same_failure():
+    print("Finding 626: one .doc file's conversion failing must not discard "
+          "a DIFFERENT, unrelated document's own (already-fine) mapping in "
+          "the same call")
+    tmp = tempfile.mkdtemp()
+    bad = os.path.join(tmp, "legacy.doc")
+    with open(bad, "wb") as f:
+        f.write(b"placeholder legacy word content")
+    good = os.path.join(tmp, "plain.pdf")
+    with open(good, "wb") as f:
+        f.write(b"%PDF-1.4 placeholder, format dispatch only cares about the extension")
+    work_dir = os.path.join(tmp, "work")
+    os.makedirs(work_dir, exist_ok=True)
+
+    def raising_convert(*a, **k):
+        raise RuntimeError("simulated unexpected soffice failure")
+
+    real_convert = req.convert_with_soffice
+    req.convert_with_soffice = raising_convert
+    try:
+        out = pack.local_docs_for({}, [bad, good], work_dir)
+    finally:
+        req.convert_with_soffice = real_convert
+    check("the sibling .pdf document is still mapped", out.get("plain.pdf") == good, out)
+
+
+def test_local_docs_for_still_converts_a_real_doc_normally():
+    print("Finding 626: the new try/except must not change the real, "
+          "already-working .doc -> .docx conversion path")
+    tmp = tempfile.mkdtemp()
+    src = os.path.join(tmp, "real.docx")
+    import docx
+    d = docx.Document()
+    d.add_paragraph("A real paragraph of text.")
+    d.save(src)
+    work_dir = os.path.join(tmp, "work")
+    os.makedirs(work_dir, exist_ok=True)
+    out = pack.local_docs_for({}, [src], work_dir)
+    check("a genuinely readable .docx still maps to its own path (not the 'doc' branch)",
+          out.get("real.docx") == src, out)
+
+
 def main():
     test_flags_the_real_misfiled_coid_case()
     test_passes_a_correctly_named_document_for_its_own_slot()
@@ -171,6 +248,9 @@ def main():
     test_still_to_write_includes_a_genuinely_missing_field_with_no_value_on_file()
     test_buyer_form_note_includes_a_genuinely_missing_field_with_no_value_on_file()
     test_buyer_form_note_with_nothing_missing_has_no_extra_clause()
+    test_local_docs_for_survives_a_failed_doc_conversion()
+    test_local_docs_for_still_isolates_a_sibling_document_on_the_same_failure()
+    test_local_docs_for_still_converts_a_real_doc_normally()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

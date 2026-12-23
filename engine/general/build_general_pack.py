@@ -667,11 +667,24 @@ def local_docs_for(manifest, doc_paths, work_dir):
     """Re-runs requirements.collect_documents()/read_document() over the
     downloaded files so manifest document names map back to local paths (a
     .doc maps to its LibreOffice .docx conversion, a zip member to its
-    extracted file)."""
+    extracted file).
+
+    Finding 626 (standing review): the "doc" branch's convert_with_soffice()
+    call had no guard - a transient I/O error converting ANY one legacy .doc
+    file anywhere in the tender's documents crashed this whole function (and
+    the pack build calling it, process_general_jobs.py's run_pack() included),
+    losing every OTHER already-collected document's mapping too. Same
+    try/except-falls-back contract Finding 612 gave this file's own to_pdf()
+    for the identical convert_with_soffice() call shape - here the safe
+    fallback is the original, unconverted path (same as the already-existing
+    `conv or d["path"]` fallback for a clean "conversion failed" result)."""
     out = {}
     for d in req.collect_documents(doc_paths, work_dir):
         if d["format"] == "doc":
-            conv = req.convert_with_soffice(d["path"], "docx", work_dir)
+            try:
+                conv = req.convert_with_soffice(d["path"], "docx", work_dir)
+            except Exception:
+                conv = None
             out[d["name"]] = conv or d["path"]
         else:
             out[d["name"]] = d["path"]
