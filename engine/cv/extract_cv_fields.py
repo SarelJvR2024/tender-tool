@@ -965,6 +965,40 @@ def process_upload(url, key, upload, client_factory=default_llm_client):
         local = os.path.join(work_dir, os.path.basename(upload["storage_path"]))
         storage_download(url, key, "cv-documents", upload["storage_path"], local)
         proposal, warnings, info = extract_from_file(local, work_dir, client=client)
+        # Companion gap to Finding 607 (PR #554, open/unmerged - don't re-fix
+        # that one: it conditions the cv_uploads PATCH just below this on
+        # status=eq.extracting). This POST (on_conflict=cv_upload_id, an
+        # upsert) had no guard of its own, with or without that fix. The LLM
+        # call just above can legitimately take a long time (OCR fallback
+        # steps included - no timeout of their own) while a DIFFERENT, con-
+        # current invocation's fail_stale_uploads() sweep reclaims this exact
+        # upload as 'extraction_failed' (STALE_AFTER_MINUTES=10 is far short
+        # of this worker's own worst case), the user clicks Retry
+        # (app/app/people/actions.ts's retryCvExtraction - status back to
+        # 'extraction_requested', claim cleared) and a brand-new worker
+        # claims and correctly finishes the SAME upload - all while this
+        # worker is still mid-call. When this call finally returns, writing
+        # here unconditionally would silently overwrite that newer worker's
+        # own, already-pending-review result with this stale answer, even
+        # though the status-filtered PATCH right after it would correctly
+        # refuse to touch cv_uploads.status. Re-checking the row's own
+        # current status immediately before this write - the same "check
+        # right before a write that can no longer be filtered itself"
+        # discipline fail_stale_uploads()'s own self-heal GET above already
+        # uses - closes the gap down to this one network round trip, instead
+        # of this entire (potentially minutes-long) extraction call.
+        current = supabase_request(url, key, "GET", f"cv_uploads?id=eq.{upload['id']}&select=status")
+        if not current or current[0].get("status") != "extracting":
+            system_alerts.record("cv_extract", f"CV upload {upload['id']} finished extracting, but its row was "
+                                               "no longer 'extracting' (most likely stale-reclaimed and retried "
+                                               "while this worker was still working) - the result was NOT saved, "
+                                               "to avoid overwriting whatever newer attempt is now in progress or "
+                                               "already stored.", "error",
+                                 context={"cv_upload_id": upload["id"], "company_id": upload.get("company_id"),
+                                          "person_id": upload.get("person_id")})
+            print(f"[orphaned] cv_upload {upload['id']}: no longer 'extracting' when this worker finished - "
+                  "result discarded, not overwritten")
+            return True
         supabase_request(url, key, "POST", "cv_extraction_results?on_conflict=cv_upload_id", {
             "company_id": upload["company_id"], "person_id": upload["person_id"], "cv_upload_id": upload["id"],
             "proposed": proposal, "warnings": warnings, "review_status": "pending_review",
