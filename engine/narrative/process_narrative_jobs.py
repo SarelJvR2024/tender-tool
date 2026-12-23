@@ -357,10 +357,33 @@ def process_one(url, key, job, out_dir):
         # customer-safe, plain sentences ("The AI service rejected this
         # request: ...") - safe to show verbatim, unlike the generic
         # Exception branch below.
-        supabase_request(
-            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}",
+        #
+        # QA pass, 2026-12-23 (worker/job-queue rotation, Finding 627): this
+        # write, and its sibling in the generic Exception branch just below,
+        # used to have no status filter at all - the SAME gap Finding 607
+        # already fixed for this function's OWN 'ready' completion write a
+        # few lines above, just missed here in both of its 'failed' writes.
+        # A job that legitimately runs past STALE_AFTER_MINUTES while this
+        # worker is still alive (slow, not crashed) can have its row
+        # flipped to 'failed' by a DIFFERENT invocation's fail_stale_jobs()
+        # sweep, with its own specific reason - and if THIS worker then
+        # reaches either of these branches too, the write used to silently
+        # re-overwrite that already-failed row with a different reason and
+        # a fresh completed_at, discarding the real one. Conditioning both
+        # on the row still being 'generating' - the state only this
+        # worker's own claim left it in - means either only ever changes a
+        # row that is genuinely still this worker's own job.
+        updated = supabase_request(
+            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
             {"status": "failed", "error_message": str(e), "completed_at": _now_iso()},
         )
+        if not updated:
+            system_alerts.record("narrative", f"Narrative document {job['id']} was refused ({e}), but its row "
+                                               "was no longer 'generating' when this worker tried to mark it "
+                                               "failed - most likely a stale-reclaim sweep already resolved it. "
+                                               "Not overwritten; check it by hand.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id"), "kind": job.get("kind")})
     except Exception as e:  # noqa: BLE001 - a bug, not a user problem
         # narrative-documents.tsx shows error_message to the customer
         # verbatim (no sanitisation on that side) - this used to write the
@@ -373,12 +396,19 @@ def process_one(url, key, job, out_dir):
         # visibility too. QA pass, 2026-10-25.
         system_alerts.record("narrative", f"Narrative generation crashed: {type(e).__name__}: {e}", "error", exc=e,
                              context={"job_id": job["id"], "company_id": job.get("company_id"), "kind": job.get("kind")})
-        supabase_request(
-            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}",
+        updated = supabase_request(
+            url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
             {"status": "failed",
              "error_message": "Could not generate this document - try again. If it keeps happening, let us know.",
              "completed_at": _now_iso()},
         )
+        if not updated:
+            system_alerts.record("narrative", f"Narrative document {job['id']} crashed, but its row was no "
+                                               "longer 'generating' when this worker tried to mark it failed - "
+                                               "most likely a stale-reclaim sweep already resolved it. Not "
+                                               "overwritten; check it by hand.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "tender_id": job.get("tender_id"), "kind": job.get("kind")})
 
 
 def poll_once(url, key, out_dir):

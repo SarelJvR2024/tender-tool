@@ -983,7 +983,31 @@ def process_job(client, job, work_root, fetch=None):
                              context={"job_id": job["id"], "kind": job.get("kind"), "company_id": job.get("company_id"),
                                       "tender_id": job.get("tender_id")})
         try:
-            client.update(JOBS_TABLE, {"id": job["id"]}, {"status": "failed", "error_message": str(e)[:1000], "completed_at": _now()})
+            # QA pass, 2026-12-23 (worker/job-queue rotation, Finding 627):
+            # this write used to have no status filter at all - the SAME gap
+            # Finding 607 already fixed for this exact function's OWN two
+            # 'ready' writes just above, just missed here in their sibling
+            # 'failed' write. A job that legitimately runs past
+            # STALE_AFTER_MINUTES while this worker is still alive (slow,
+            # not crashed) can have its row flipped to 'failed' by a
+            # DIFFERENT invocation's fail_stale_jobs() sweep, with its own
+            # specific reason - and if THIS worker's own try block then hits
+            # a later, unrelated exception too, this write used to silently
+            # re-overwrite that already-failed row with a different error
+            # message and a fresh completed_at, discarding the real one.
+            # Conditioning this write on the row still being 'generating' -
+            # the state only this worker's own claim left it in - means it
+            # only ever changes a row that is genuinely still this worker's
+            # own job.
+            updated = client.update(JOBS_TABLE, {"id": job["id"], "status": "generating"},
+                                    {"status": "failed", "error_message": str(e)[:1000], "completed_at": _now()})
+            if not updated:
+                system_alerts.record("general", f"General engine job {job['id']} failed ({e}), but its row was "
+                                                f"no longer 'generating' when this worker tried to mark it failed "
+                                                "- most likely a stale-reclaim sweep already resolved it. Not "
+                                                "overwritten; check it by hand.", "error",
+                                     context={"job_id": job["id"], "kind": job.get("kind"),
+                                              "company_id": job.get("company_id"), "tender_id": job.get("tender_id")})
         except Exception as e2:
             system_alerts.record("general", f"Could not mark a failed general job as failed: {type(e2).__name__}: {e2}",
                                  "error", exc=e2, context={"job_id": job["id"], "company_id": job.get("company_id")})

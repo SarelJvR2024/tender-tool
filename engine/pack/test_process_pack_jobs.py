@@ -570,6 +570,59 @@ def test_could_not_mark_a_failed_pack_job_as_failed_alert_carries_company_id():
           nested is not None and nested["context"].get("company_id") == "c-nested", alerts)
 
 
+def test_process_job_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved():
+    print("process_job(): the except-block 'failed' update does not overwrite a row a "
+          "concurrent stale-reclaim sweep already resolved (Finding 627)")
+    # Same race, same function, as Finding 607 already fixed for this
+    # function's OWN 'ready' update a few lines above - just the sibling
+    # 'failed' write in the except block, independently missed by that fix.
+    rows = [{"id": "job-race", "status": "requested", "company_id": "c1", "tender_id": "t1"}]
+    client = FakeClient(rows)
+
+    def gather_stub(client, job, work):
+        # Simulate a concurrent fail_stale_jobs() sweep resolving this SAME
+        # row to 'failed', with its own real reason, while this worker
+        # (already past its own claim, now status='generating') is still
+        # working - then force this worker's own unrelated crash.
+        rows[0]["status"] = "failed"
+        rows[0]["error_message"] = "The SANRAL pack builder stopped mid-job (no result after 90 minutes)."
+        raise RuntimeError("synthetic unrelated crash")
+
+    real_gather, real_record = ppj.gather, ppj.system_alerts.record
+    alerts = []
+    ppj.gather = gather_stub
+    ppj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = ppj.process_job(client, rows[0], tempfile.mkdtemp())
+    finally:
+        ppj.gather = real_gather
+        ppj.system_alerts.record = real_record
+
+    check("process_job() returns None (handled)", result is None)
+    check("the real stale-sweep reason is NOT overwritten with the generic crash message (the bug this guards)",
+          rows[0]["error_message"] == "The SANRAL pack builder stopped mid-job (no result after 90 minutes).",
+          rows[0])
+    check("the mismatch is alerted instead of silently discarded",
+          any("no longer 'generating'" in a[1] for a, kw in alerts), alerts)
+
+
+def test_process_job_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating():
+    print("process_job(): negative control - the except-block 'failed' update still marks a "
+          "genuinely-still-generating row failed")
+    rows = [{"id": "job-normal", "status": "requested", "company_id": "c1", "tender_id": "t1"}]
+    client = FakeClient(rows)
+    real_gather = ppj.gather
+    ppj.gather = lambda client, job, work: (_ for _ in ()).throw(RuntimeError("synthetic unrelated crash"))
+    try:
+        result = ppj.process_job(client, rows[0], tempfile.mkdtemp())
+    finally:
+        ppj.gather = real_gather
+    check("process_job() returns None", result is None)
+    check("the row is genuinely marked failed (negative control, no regression)",
+          rows[0]["status"] == "failed", rows[0])
+    check("completed_at is set", bool(rows[0].get("completed_at")), rows[0])
+
+
 class RaisingOnFirstUpdate(FakeClient):
     """The identical shape as RaisingOnSecondUpdate above, just inverted: the
     FIRST update() call (marking the first stale job in the sweep as failed)
@@ -827,6 +880,8 @@ def main():
     test_process_job_cleans_up_storage_when_a_later_upload_fails()
     test_suggested_person_label_flags_a_real_override_even_when_unresolved()
     test_could_not_mark_a_failed_pack_job_as_failed_alert_carries_company_id()
+    test_process_job_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved()
+    test_process_job_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
     test_sync_tender_requirements_and_b7_setup_alerts_carry_company_id()
     test_sync_tender_requirements_mid_batch_insert_failure_does_not_strand_a_tender_on_a_partial_position_list()

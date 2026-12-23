@@ -920,8 +920,31 @@ def process_job(client, job, work_root, keep=False):
                              exc=e, context={"job_id": job["id"], "company_id": job.get("company_id"),
                                              "tender_id": job.get("tender_id")})
         try:
-            client.update("pack_generation_jobs", {"id": job["id"]},
-                          {"status": "failed", "error_message": msg[:2000], "completed_at": _ts()})
+            # QA pass, 2026-12-23 (worker/job-queue rotation, Finding 627):
+            # this write used to have no status filter at all - the SAME gap
+            # Finding 607 already fixed for this exact function's OTHER write
+            # a few lines above (the 'ready' completion update), just missed
+            # here in its sibling 'failed' write. A job that legitimately
+            # runs past STALE_AFTER_MINUTES while this worker is still alive
+            # (slow, not crashed) can have its row flipped to 'failed' by a
+            # DIFFERENT invocation's fail_stale_jobs() sweep, with its own
+            # specific reason - and if THIS worker's own try block then hits
+            # a later, unrelated exception too, this write used to silently
+            # re-overwrite that already-failed row with a different,
+            # possibly less useful error message and a fresh completed_at,
+            # discarding the real one. Conditioning this write on the row
+            # still being 'generating' - the state only this worker's own
+            # claim left it in - means it only ever changes a row that is
+            # genuinely still this worker's own job.
+            updated = client.update("pack_generation_jobs", {"id": job["id"], "status": "generating"},
+                                    {"status": "failed", "error_message": msg[:2000], "completed_at": _ts()})
+            if not updated:
+                system_alerts.record("pack", f"SANRAL pack job {job['id']} failed ({msg}), but its row was no "
+                                             "longer 'generating' when this worker tried to mark it failed - most "
+                                             "likely a stale-reclaim sweep already resolved it. Not overwritten; "
+                                             "check it by hand.", "error",
+                                     context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                              "tender_id": job.get("tender_id")})
         except Exception as e2:  # the job row couldn't even be marked: it stays 'generating' until fail_stale_jobs
             system_alerts.record("pack", f"Could not mark a failed pack job as failed: {type(e2).__name__}: {e2}",
                                  "error", exc=e2, context={"job_id": job["id"], "company_id": job.get("company_id")})
