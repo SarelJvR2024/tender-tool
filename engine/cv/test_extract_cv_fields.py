@@ -717,6 +717,71 @@ def test_safe_update_alert_carries_company_id():
         check(ctx.get("company_id") == "c-safe-update", f"the alert carries the upload's own company_id ({ctx})")
 
 
+def test_process_upload_does_not_overwrite_a_fresher_result_from_a_stale_reclaimed_retry(docx_path, tmp):
+    print("5e. process_upload(): a worker whose claim was stale-reclaimed and retried while it "
+          "was still (slowly) working, not dead, must not silently overwrite a newer worker's "
+          "own, already-stored extraction result when it finally finishes (Finding - see "
+          "QA-Edge-Case-Findings.md)")
+    # Companion gap to Finding 607 (PR #554, open/unmerged): that fix conditions
+    # process_upload()'s own cv_uploads completion PATCH on status=eq.extracting -
+    # but the cv_extraction_results POST immediately ABOVE it (on_conflict=
+    # cv_upload_id, an upsert) has no guard at all, with or without that fix.
+    # Reachable with no crash required: app/app/people/actions.ts's own
+    # retryCvExtraction() resets a genuinely 'extraction_failed' upload straight
+    # back to 'extraction_requested' (clearing the old claim) - exactly what a
+    # concurrent fail_stale_uploads() sweep produces for a worker that is
+    # merely slow, not dead (this file's own STALE_AFTER_MINUTES=10 is far
+    # shorter than LLM_TIMEOUT_SECONDS=180's own worst case plus OCR fallback
+    # steps that have no timeout of their own). A brand-new worker then claims
+    # and correctly finishes the SAME upload while the original, slow worker is
+    # still mid-call - and when that original worker's own (stale) LLM call
+    # finally returns, its unguarded POST silently clobbers the fresh worker's
+    # own, already-pending-review result with its own stale one.
+    db = MemoryDb({"c1/people/p1/uploads/a-naledi_cv.docx": docx_path})
+    base = {"company_id": "c1", "person_id": "p1", "mode": "ai_extract",
+            "storage_path": "c1/people/p1/uploads/a-naledi_cv.docx", "created_at": "1"}
+    # The stale worker's own snapshot, exactly as poll_once() would have read it
+    # before claiming - starts 'extraction_requested' so claim_upload() inside
+    # process_upload() succeeds for real, exercising the actual completion
+    # write below rather than a short-circuited "already claimed" skip.
+    db.tables["cv_uploads"] = [dict(base, id="u1", status="extraction_requested")]
+
+    FRESH_PROPOSAL = {"document_kind": "cv", "person": {"role": {"value": "FRESH worker's own answer"}},
+                      "projects": [], "other_registrations": []}
+
+    def slow_but_still_alive_llm_call(**kw):
+        # The concurrent interleaving, injected at the one point this test can
+        # control: while THIS worker's own LLM call is "in flight" (slow, not
+        # crashed), a stale-reclaim sweep + user Retry + a brand-new worker's
+        # own full, correct extraction all happen and land first.
+        db.tables["cv_uploads"][0].update({"status": "extracted", "extraction_claimed_at": None,
+                                           "extraction_error": None, "extraction_completed_at": "fresh-worker-time"})
+        db.tables["cv_extraction_results"] = [{
+            "id": "fresh-result", "cv_upload_id": "u1", "company_id": "c1", "person_id": "p1",
+            "review_status": "pending_review", "proposed": FRESH_PROPOSAL, "warnings": [],
+        }]
+        return StubResponse(json.dumps(GOOD_ANSWER))  # THIS (stale) worker's own, now-superseded answer
+
+    stub = types.SimpleNamespace(beta=types.SimpleNamespace(messages=types.SimpleNamespace(
+        create=lambda **kw: slow_but_still_alive_llm_call(**kw))))
+
+    real_request = x.supabase_request
+    x.supabase_request = db.request
+    try:
+        stale_snapshot = dict(db.tables["cv_uploads"][0])  # captured before the race unfolds
+        x.process_upload("u", "k", stale_snapshot, client_factory=lambda: stub)
+    finally:
+        x.supabase_request = real_request
+
+    result = db.tables["cv_extraction_results"][0]
+    upload = db.tables["cv_uploads"][0]
+    check(result["proposed"] == FRESH_PROPOSAL,
+          f"the fresher worker's own result must survive untouched - it was clobbered by the stale "
+          f"worker's own superseded answer instead ({result['proposed']})")
+    check(upload["status"] == "extracted", "the upload row itself is still correctly 'extracted' "
+          "(by the fresh worker, not resurrected with the stale worker's own completion_at/error)")
+
+
 def test_ocr(docx_path, tmp):
     """EXPERIMENTAL OCR path (engine/ocr/scan_ocr.py). Needs tesseract; skipped
     (stated, not silently) where it isn't installed."""
@@ -851,6 +916,7 @@ def main():
         test_fail_stale_uploads_alerts_carry_company_id()
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
         test_safe_update_alert_carries_company_id()
+        test_process_upload_does_not_overwrite_a_fresher_result_from_a_stale_reclaimed_retry(docx_path, tmp)
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
