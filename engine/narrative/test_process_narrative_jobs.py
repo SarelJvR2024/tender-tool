@@ -276,6 +276,73 @@ def test_process_one_happy_path_writes_ready_with_every_generation_field():
     check("generated_storage_path points under this tender/job", "t1" in row.get("generated_storage_path", ""))
 
 
+def test_process_one_generation_failed_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved():
+    print("process_one(): the GenerationFailed 'failed' write does not overwrite a row a "
+          "concurrent stale-reclaim sweep already resolved (Finding 627)")
+    # Same race, same function, as Finding 607 already fixed for this
+    # function's OWN 'ready' write a few lines above - just this sibling
+    # 'failed' write (one of two), independently missed by that fix.
+    db = FakeDB({
+        "narrative_documents": [{"id": "job-1", "status": "requested", "company_id": "c1", "tender_id": "t1"}],
+    })
+    original_db, original_build_context = pnj.supabase_request, pnj.build_context
+
+    def build_context_stub(url, key, job):
+        row = db.tables["narrative_documents"][0]
+        row["status"] = "failed"
+        row["error_message"] = "Narrative generation stopped mid-job (no result after 60 minutes)."
+        raise pnj.GenerationFailed("The AI service rejected this request: synthetic refusal")
+
+    pnj.supabase_request = db
+    pnj.build_context = build_context_stub
+    ALERTS.clear()
+    try:
+        pnj.process_one("url", "key", {"id": "job-1", "company_id": "c1", "tender_id": "t1", "kind": "cover_letter",
+                                       "style_length": "standard", "style_detail": "detailed",
+                                       "style_visual": "structured"}, "/tmp")
+    finally:
+        pnj.supabase_request = original_db
+        pnj.build_context = original_build_context
+
+    row = db.tables["narrative_documents"][0]
+    check("the real stale-sweep reason is NOT overwritten with the GenerationFailed reason (the bug this guards)",
+          row["error_message"] == "Narrative generation stopped mid-job (no result after 60 minutes).", row)
+    check("the mismatch is alerted instead of silently discarded",
+          any("no longer 'generating'" in a["p_message"] for a in ALERTS), ALERTS)
+
+
+def test_process_one_generic_crash_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved():
+    print("process_one(): the generic-Exception 'failed' write does not overwrite a row a "
+          "concurrent stale-reclaim sweep already resolved (Finding 627)")
+    db = FakeDB({
+        "narrative_documents": [{"id": "job-2", "status": "requested", "company_id": "c1", "tender_id": "t1"}],
+    })
+    original_db, original_build_context = pnj.supabase_request, pnj.build_context
+
+    def build_context_stub(url, key, job):
+        row = db.tables["narrative_documents"][0]
+        row["status"] = "failed"
+        row["error_message"] = "Narrative generation stopped mid-job (no result after 60 minutes)."
+        raise ValueError("Some raw internal detail")
+
+    pnj.supabase_request = db
+    pnj.build_context = build_context_stub
+    ALERTS.clear()
+    try:
+        pnj.process_one("url", "key", {"id": "job-2", "company_id": "c1", "tender_id": "t1", "kind": "cover_letter",
+                                       "style_length": "standard", "style_detail": "detailed",
+                                       "style_visual": "structured"}, "/tmp")
+    finally:
+        pnj.supabase_request = original_db
+        pnj.build_context = original_build_context
+
+    row = db.tables["narrative_documents"][0]
+    check("the real stale-sweep reason is NOT overwritten with the generic crash message (the bug this guards)",
+          row["error_message"] == "Narrative generation stopped mid-job (no result after 60 minutes).", row)
+    check("the mismatch is alerted instead of silently discarded",
+          any("no longer 'generating'" in a["p_message"] for a in ALERTS), ALERTS)
+
+
 def test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises():
     """The two 'not this job's fault' exceptions are handled on purpose
     differently: TransientError is swallowed so the loop carries on to the
@@ -584,6 +651,8 @@ def main():
     test_claim_job_defers_not_fails_when_a_different_company_already_holds_the_same_tender_kind_slot()
     test_fail_stale_jobs_marks_old_generating_jobs_failed_and_leaves_fresh_ones_alone()
     test_process_one_happy_path_writes_ready_with_every_generation_field()
+    test_process_one_generation_failed_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved()
+    test_process_one_generic_crash_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved()
     test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises()
     test_main_once_with_nothing_queued_prints_a_quiet_prefixed_line()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()

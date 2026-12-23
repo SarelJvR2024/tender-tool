@@ -509,11 +509,40 @@ def process_job(url, key, job, out_dir):
             # a stray control character in a profile field raises
             # "All strings must be XML compatible: ..." naming python-docx
             # internals, with no indication which field was the problem).
-            supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}", {
+            #
+            # QA pass, 2026-12-23 (worker/job-queue rotation, Finding 627):
+            # this write used to have no status filter at all - the SAME gap
+            # Finding 607 already fixed for this exact function's OTHER write
+            # a few lines above (the 'ready' completion PATCH), just missed
+            # here in its sibling 'failed' write. A job that legitimately
+            # runs past STALE_AFTER_MINUTES while this worker is still alive
+            # (not crashed - just slow) can have its row flipped to 'failed'
+            # by a DIFFERENT invocation's fail_stale_jobs() sweep, with its
+            # own specific reason ("the worker stopped mid-job...") - and
+            # THEN this worker's own try block can still hit an unrelated,
+            # later exception of its own and land here, where this write
+            # used to silently re-overwrite that already-failed row with a
+            # generic "Could not generate this CV" reason, discarding the
+            # real diagnostic the stale sweep had already recorded (Finding
+            # 608's exact "silent-diagnostic overwrite" shape, on a fresh
+            # write site). Conditioning this write on the row still being
+            # 'generating' - the state ONLY this worker's own claim left it
+            # in - means it only ever changes a row that is genuinely still
+            # this worker's own job; an empty result means something else
+            # already resolved it, which is itself alert-worthy, not
+            # silently discarded.
+            updated = supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}&status=eq.generating", {
                 "status": "failed",
                 "error_message": "Could not generate this CV - try again. If it keeps happening, let us know.",
                 "completed_at": _now_iso(),
             })
+            if not updated:
+                system_alerts.record("cv", f"CV job {job['id']} crashed ({type(e).__name__}: {e}), but its row "
+                                           "was no longer 'generating' when this worker tried to mark it failed - "
+                                           "most likely a stale-reclaim sweep already resolved it. Not overwritten; "
+                                           "check it by hand.", "error",
+                                     context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                              "person_id": job.get("person_id")})
         except Exception as e2:
             system_alerts.record("cv", f"Could not mark a failed CV job as failed: {type(e2).__name__}: {e2}",
                                  "error", exc=e2, context={"job_id": job["id"], "company_id": job.get("company_id")})

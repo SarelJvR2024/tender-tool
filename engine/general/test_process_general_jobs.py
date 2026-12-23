@@ -292,6 +292,57 @@ def test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id():
           nested is not None and nested["context"].get("company_id") == "c-nested", alerts)
 
 
+def test_process_job_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved():
+    print("process_job(): the except-block 'failed' update does not overwrite a row a "
+          "concurrent stale-reclaim sweep already resolved (Finding 627)")
+    # Same race, same function, as Finding 607 already fixed for this
+    # function's OWN two 'ready' updates - just the sibling 'failed' write
+    # in the except block, independently missed by that fix.
+    rows = [{"id": "job-race", "status": "requested", "kind": "generate_pack", "engine": "general",
+             "company_id": "c1", "tender_id": "t1"}]
+    client = FakeClient(rows)
+
+    def run_pack_stub(client, job, work_root, fetch):
+        rows[0]["status"] = "failed"
+        rows[0]["error_message"] = "The general pack builder stopped mid-job (no result after 90 minutes)."
+        raise RuntimeError("synthetic unrelated crash")
+
+    real_run, real_record = pgj.run_pack, pgj.system_alerts.record
+    alerts = []
+    pgj.run_pack = run_pack_stub
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = pgj.process_job(client, rows[0], tempfile.mkdtemp(), fetch=None)
+    finally:
+        pgj.run_pack = real_run
+        pgj.system_alerts.record = real_record
+
+    check("process_job() returns True (handled)", result is True)
+    check("the real stale-sweep reason is NOT overwritten with the generic crash message (the bug this guards)",
+          rows[0]["error_message"] == "The general pack builder stopped mid-job (no result after 90 minutes).",
+          rows[0])
+    check("the mismatch is alerted instead of silently discarded",
+          any("no longer 'generating'" in a[1] for a, kw in alerts), alerts)
+
+
+def test_process_job_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating():
+    print("process_job(): negative control - the except-block 'failed' update still marks a "
+          "genuinely-still-generating row failed")
+    rows = [{"id": "job-normal", "status": "requested", "kind": "generate_pack", "engine": "general",
+             "company_id": "c1", "tender_id": "t1"}]
+    client = FakeClient(rows)
+    real_run = pgj.run_pack
+    pgj.run_pack = lambda client, job, work_root, fetch: (_ for _ in ()).throw(RuntimeError("synthetic crash"))
+    try:
+        result = pgj.process_job(client, rows[0], tempfile.mkdtemp(), fetch=None)
+    finally:
+        pgj.run_pack = real_run
+    check("process_job() returns True", result is True)
+    check("the row is genuinely marked failed (negative control, no regression)",
+          rows[0]["status"] == "failed", rows[0])
+    check("completed_at is set", bool(rows[0].get("completed_at")), rows[0])
+
+
 def test_gather_pack_inputs_signatory_fallback():
     print("gather_pack_inputs(): signatory falls back to the company's own designated signatory")
     job = {"company_id": "co-a", "tender_id": "t-a"}
@@ -595,6 +646,8 @@ def main():
     test_within_real_closing_date_uses_its_own_sast_day_not_a_naive_utc_slice()
     test_within_malformed_completion_date_alert_carries_company_id()
     test_fail_stale_jobs_could_not_mark_failed_alert_carries_company_id()
+    test_process_job_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved()
+    test_process_job_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating()
     test_gather_pack_inputs_signatory_fallback()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()

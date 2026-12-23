@@ -20,6 +20,7 @@ Run: python3 engine/cv/test_process_cv_jobs.py
 """
 import datetime
 import os
+import re
 import sys
 import urllib.parse
 
@@ -65,7 +66,12 @@ def test_crash_sets_completed_at():
         pcj.fetch_job_context = original_fetch
 
     check("process_job() returns True even on a handled crash", result is True)
-    failed_patches = [c for c in stub.calls if c[0] == "PATCH" and c[1] == "generated_cvs?id=eq.job-1"]
+    # Finding 627: this write now carries its own status=eq.generating filter
+    # (the same race-safety fix Finding 607 already gave this function's
+    # sibling 'ready' completion PATCH), so its path is no longer the bare
+    # id=eq.<id> it used to be.
+    failed_patches = [c for c in stub.calls
+                      if c[0] == "PATCH" and c[1] == "generated_cvs?id=eq.job-1&status=eq.generating"]
     check("exactly one failure PATCH sent", len(failed_patches) == 1, f"got {len(failed_patches)}")
     if failed_patches:
         body = failed_patches[0][2]
@@ -114,6 +120,114 @@ def test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id():
     nested = next((kw for _, kw in alerts if "Could not mark" in _[1]), None)
     check("the nested 'could not mark as failed' alert carries the job's own company_id",
           nested is not None and nested["context"].get("company_id") == "c-nested", alerts)
+
+
+class RowDb:
+    """A minimal fake PostgREST that actually tracks one row's state, so a
+    status=eq.<x> filter in a PATCH path can genuinely succeed or fail
+    depending on the row's CURRENT status - unlike StubSupabase/
+    RaisingOnSecondPatch above, which only ever check the path string, not a
+    real row. Needed here because the bug this guards only shows up when the
+    row's status has already moved on by the time the failure PATCH runs."""
+    def __init__(self, rows):
+        self.rows = {r["id"]: dict(r) for r in rows}
+        self.calls = []
+
+    def __call__(self, url, key, method, path, body=None):
+        self.calls.append((method, path, body))
+        m = re.search(r"id=eq\.([^&]+)", path)
+        job_id = m.group(1) if m else None
+        if method == "PATCH":
+            row = self.rows.get(job_id)
+            if row is None:
+                return []
+            sm = re.search(r"status=eq\.([^&]+)", path)
+            if sm and row.get("status") != sm.group(1):
+                return []
+            row.update(body)
+            return [row]
+        return []
+
+
+def test_crash_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved():
+    print("process_job(): the except-block 'failed' PATCH does not overwrite a row a "
+          "concurrent stale-reclaim sweep already resolved (Finding 627)")
+    # Same race, same file, same function as Finding 607 (PR #554) already
+    # fixed for this function's OWN 'ready' completion PATCH a few lines
+    # above - just the sibling 'failed' write in the except block below it,
+    # independently missed by that fix. A job that legitimately runs past
+    # STALE_AFTER_MINUTES while this worker is still alive (slow, not
+    # crashed) can have its row flipped to 'failed' by a DIFFERENT
+    # invocation's fail_stale_jobs() sweep, with its own specific reason -
+    # and if THIS worker's own try block then hits an unrelated, later
+    # exception and reaches this except block, the old unconditional PATCH
+    # (status, by id only) silently re-overwrote that already-failed row
+    # with a generic "Could not generate this CV" message, discarding the
+    # real stale-sweep reason (a silent-diagnostic overwrite, Finding 608's
+    # exact shape, on a different write site).
+    db = RowDb([{"id": "job-race", "status": "requested", "error_message": None, "completed_at": None,
+                "company_id": "c1", "person_id": "p1"}])
+
+    def fetch_stub(url, key, job):
+        # Simulate the concurrent stale-reclaim sweep landing while this
+        # worker (already past claim_job(), now status='generating') is
+        # still working, then force THIS worker's own unrelated crash.
+        db.rows["job-race"]["status"] = "failed"
+        db.rows["job-race"]["error_message"] = "The CV builder stopped mid-job (no result after 60 minutes)."
+        raise RuntimeError("synthetic unrelated crash")
+
+    original_request, original_fetch, original_record = pcj.supabase_request, pcj.fetch_job_context, pcj.system_alerts.record
+    alerts = []
+    pcj.supabase_request = db
+    pcj.fetch_job_context = fetch_stub
+    pcj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        result = pcj.process_job("https://x", "key", {"id": "job-race", "format": "sanral_keyperson",
+                                                       "detail": "full", "company_id": "c1", "person_id": "p1"},
+                                 "/tmp")
+    finally:
+        pcj.supabase_request = original_request
+        pcj.fetch_job_context = original_fetch
+        pcj.system_alerts.record = original_record
+
+    row = db.rows["job-race"]
+    check("process_job() still returns True (handled)", result is True)
+    check("the real stale-sweep reason is NOT overwritten with the generic crash message (the bug this guards)",
+          row["error_message"] == "The CV builder stopped mid-job (no result after 60 minutes).", row)
+    check("the row's status stays 'failed' (from the stale sweep), not re-set to 'failed' with a new timestamp",
+          row["status"] == "failed", row)
+    check("completed_at from the stale sweep is left alone, not clobbered by this worker's own PATCH",
+          row["completed_at"] is None, row)
+    check("the mismatch is alerted instead of silently discarded",
+          any("no longer 'generating'" in a[0][1] for a in alerts), alerts)
+
+
+def test_crash_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating():
+    print("process_job(): negative control - the except-block 'failed' PATCH still marks a "
+          "genuinely-still-generating row failed, status filter included")
+    db = RowDb([{"id": "job-normal", "status": "requested", "error_message": None, "completed_at": None,
+                "company_id": "c1", "person_id": "p1"}])
+
+    def fetch_stub(url, key, job):
+        raise RuntimeError("synthetic unrelated crash")
+
+    original_request, original_fetch = pcj.supabase_request, pcj.fetch_job_context
+    pcj.supabase_request = db
+    pcj.fetch_job_context = fetch_stub
+    try:
+        result = pcj.process_job("https://x", "key", {"id": "job-normal", "format": "sanral_keyperson",
+                                                       "detail": "full", "company_id": "c1", "person_id": "p1"},
+                                 "/tmp")
+    finally:
+        pcj.supabase_request = original_request
+        pcj.fetch_job_context = original_fetch
+
+    row = db.rows["job-normal"]
+    check("process_job() returns True", result is True)
+    check("the row is genuinely marked failed (negative control, no regression)", row["status"] == "failed", row)
+    check("error_message is the generic customer-facing message", "Could not generate this CV" in
+          (row["error_message"] or ""), row)
+    check("completed_at is set", row["completed_at"] is not None, row)
 
 
 class FakeQueue:
@@ -411,6 +525,8 @@ def test_process_job_cleans_up_storage_when_a_later_upload_fails():
 
 
 test_crash_sets_completed_at()
+test_crash_failure_write_does_not_resurrect_a_row_a_stale_sweep_already_resolved()
+test_crash_failure_write_still_succeeds_when_the_row_genuinely_is_still_generating()
 test_fail_stale_jobs_survives_a_malformed_claimed_at()
 test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
 test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id()
