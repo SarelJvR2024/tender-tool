@@ -181,11 +181,60 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+ROOT = os.path.join(HERE, "..", "..")
+COMPLETE_CO_PROFILE = os.path.join(ROOT, "config", "test_companies", "complete_co.json")
+SAMPLE_SLUG = "R.334-030-2025.1F"
+
+
+def test_docx_pdf_word_conversion_failure_does_not_crash_the_whole_pack_build():
+    print("build_submission_pack()'s own docx_pdf() (covers/A-Forms/C.1.2.3/Form of Offer): "
+          "a Word->PDF conversion failure must omit that one section, not crash the whole build")
+    # Standing QA/robustness review, SANRAL pack rotation, 38th lap. _to_pdf()'s
+    # own OFFICE_EXT branch (vault documents/CVs) already had its Word-conversion
+    # guard added (Finding 614, open PR) - this is a SEPARATE call site in the
+    # same file, build_submission_pack()'s nested docx_pdf() (covers, A-Forms
+    # bundle, C.1.2.3 Contract Data, Form of Offer), which had no guard at all:
+    # any transient failure converting ANY one of those files crashed the real
+    # SANRAL pack build for the whole company, losing every already-built
+    # section, not just the one bad conversion.
+    import harness_pack as hp  # imported here, not at module top: sets its own sys.path
+
+    out_dir = tempfile.mkdtemp(prefix="test_docx_pdf_crash_")
+    real_convert = ap._convert_to_pdf
+    try:
+        def flaky(path, work_dir):
+            if os.path.basename(path) == "A_Forms_FILLED.docx":
+                raise RuntimeError("synthetic transient LibreOffice/UNO failure converting A-Forms")
+            return real_convert(path, work_dir)
+        ap._convert_to_pdf = flaky
+
+        crashed = False
+        try:
+            result = hp.run_pack_one(COMPLETE_CO_PROFILE, SAMPLE_SLUG, out_dir)
+        except Exception as e:
+            crashed = True
+            check("build_submission_pack() does not crash the whole pack on one bad docx conversion",
+                  False, f"raised {type(e).__name__}: {e}")
+        if not crashed:
+            check("the pack still builds (outcome == 'built')", result.get("outcome") == "built", result)
+            if result.get("outcome") == "built":
+                omitted_titles = [o["title"] for o in result["manifest"]["omitted"]]
+                check("the A-Forms bundle section is omitted, not the whole pack",
+                      any("A-Forms bundle" in t for t in omitted_titles), omitted_titles)
+                check("the real conversion failure reason reaches the manifest's warnings - not silently dropped",
+                      any("A_Forms_FILLED.docx could not be converted to PDF" in w
+                          for w in result["manifest"]["warnings"]), result["manifest"]["warnings"])
+    finally:
+        ap._convert_to_pdf = real_convert
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_docx_pdf_word_conversion_failure_does_not_crash_the_whole_pack_build()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

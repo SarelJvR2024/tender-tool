@@ -446,9 +446,30 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
         }
 
     def docx_pdf(path):
+        """The one shared Word->PDF converter for every docx returnable built
+        by this function (envelope covers, A-Forms bundle, C.1.2.3 Contract
+        Data, Form of Offer) - a SEPARATE call site from _to_pdf()'s own
+        OFFICE_EXT branch (vault documents / CVs), which Finding 614 already
+        guarded. This one had no guard at all: _convert_to_pdf() is written
+        to never raise on its own (it catches everything internally and
+        returns None), but a failure building its own local filesystem state
+        before that call - e.g. this function's `os.path.dirname(path)`
+        target not existing, or any other transient I/O error - still
+        propagated straight out, crashing the WHOLE SANRAL pack build on one
+        bad docx conversion rather than just omitting that one section (the
+        same "crash the batch from inside a shared per-item helper" shape as
+        Finding 614/612/626's own _to_pdf()/to_pdf()/local_docs_for() fixes,
+        here in a fourth, previously unswept call site in this same file).
+        Standing QA/robustness review, SANRAL pack rotation, 38th lap."""
         if not path or not os.path.exists(path):
             return None
-        return _convert_to_pdf(path, os.path.dirname(path))
+        try:
+            return _convert_to_pdf(path, os.path.dirname(path))
+        except Exception as e:
+            warnings.append(f"{os.path.basename(path)} could not be converted to PDF "
+                            f"({type(e).__name__}: {e}) - this section is not included; the "
+                            "filled .docx for it is supplied separately with this pack.")
+            return None
 
     def sec(title, envelope, pdf, reason=None, warning=None):
         return {"title": title, "envelope": envelope, "pdf": pdf,
