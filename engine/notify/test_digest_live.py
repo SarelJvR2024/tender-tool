@@ -27,6 +27,7 @@ exists, System-Status gap 9).
     python3 engine/notify/test_digest_live.py
 """
 import contextlib
+import copy
 import datetime
 import io
 import json
@@ -486,9 +487,121 @@ def test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_clo
     check(items2 == [], f"a second run the same day reports nothing new (already seen), got {items2}")
 
 
+def test_seen_store_write_failure_does_not_crash_the_whole_run():
+    """Finding 625 (compliance/reminders rotation, lap 42): main()'s own
+    `if mode == "live":` block used to call watch_deadlines.save_seen_db()
+    and save_readiness_seen_db() with no try/except at all, sitting between
+    every signal this run had already computed (document_expiry, tender_
+    tasks, readiness_changes, tender_updates, reassessed, listing_changes -
+    every one of which already has its own "a failure must not cost anyone
+    the rest of their digest" isolation a few lines above this call site)
+    and the per-person digest loop right after it. A transient Supabase
+    write failure on EITHER seen table - a timeout, a dropped connection, a
+    5xx - raised straight out of main() uncaught: the digests loop never
+    ran, --out was never written, and EVERY roster entry on the WHOLE
+    platform lost its digest for the day.
+
+    Lap 41 (PR #566) flagged this exact call site but judged a crash here
+    "low severity... a harmless duplicate re-report" - true only of what the
+    seen-store write itself would have recorded (an item simply gets
+    reported again tomorrow), not of the real consequence of leaving the
+    call unguarded, which is a same-day, whole-platform outage of the daily
+    digest, not a duplicate report next run. Confirmed live: before this
+    fix, a save_seen_db() failure propagated out of daily_digest.main()
+    uncaught and no digest.json was ever written, for a roster that would
+    otherwise have had a complete, already-computed digest."""
+    print("\na transient seen-store write failure does not cost anyone their digest (Finding 625)")
+
+    def fresh_rows():
+        # A real document-expiry item (COID inside the lead window, never
+        # seen before) AND a real readiness change (field_provenance row
+        # with a "missing" status, never seen before), so BOTH
+        # save_seen_db() and save_readiness_seen_db() actually have a row to
+        # write this run - otherwise either one returns 0 without ever
+        # calling client.upsert() at all, and that half of this test would
+        # pass "no crash" for a reason that has nothing to do with the fix
+        # (nothing to write in the first place).
+        return {
+            "companies": [{"id": "co-seenfail", "legal_name": "Seen Failure Co", "bee_level": 1,
+                           "black_ownership_pct": 100, "cidb_grading": None, "registered_address": None,
+                           "is_test_company": False, "coid_letter_of_good_standing_expiry": D(20)}],
+            "experience_items": [{"id": "e-seenfail", "company_id": "co-seenfail",
+                                  "disciplines": ["security_facilities"], "tagged_at": "2026-10-01"}],
+            "company_offices": [],
+            "company_members": [{"user_id": "u-seenfail", "company_id": "co-seenfail", "tender_role": "full_cycle",
+                                 "daily_digest_opt_in": True, "companies": {"legal_name": "Seen Failure Co"}}],
+            "_member_labels": [{"user_id": "u-seenfail", "label": "nomsa@seenfail.example"}],
+            "people": [],
+            "tender_tasks": [],
+            "tenders": [{"id": "tn-seenfail", "contract_no": "SF1", "title": "Some tender",
+                        "closing_date": D(30), "status": "open"}],
+            "tender_packs": [{"id": "pk-seenfail", "company_id": "co-seenfail", "tender_id": "tn-seenfail"}],
+            "field_provenance": [{"id": "fp-seenfail", "tender_pack_id": "pk-seenfail",
+                                  "field_key": "company.bee_level", "status": "missing",
+                                  "reason": "no certificate", "updated_at": "2026-10-17"}],
+        }
+
+    class FailingSeenClient(MemClient):
+        def __init__(self, fail_table):
+            self.fail_table = fail_table
+
+        def upsert(self, table, rows, on_conflict):
+            if table == self.fail_table:
+                raise RuntimeError(f"simulated transient Supabase failure writing {table}")
+            return super().upsert(table, rows, on_conflict)
+
+    daily_digest.fetch_releases = lambda days=14, sources="all", with_documents=True: ([], None)
+    watch_deadlines.supabase_request = pgrest.fake_request
+
+    # Snapshot the module's own big fixture before clobbering it below - it's
+    # the input main() (the sibling test function) needs for the rest of this
+    # file's own run, and nothing else in this file resets it afterwards.
+    original_rows = copy.deepcopy(ROWS)
+    try:
+        for fail_table in (watch_deadlines.SEEN_TABLE, daily_digest.READINESS_TABLE):
+            # Two parallel data sources back this CLI run: watch_deadlines.
+            # supabase_request (-> pgrest.ROWS) for the compliance/task/
+            # readiness reads, company_profiles.RestClient (-> MemClient,
+            # this module's own top-level ROWS) for the Discovery scoring
+            # side. Reset BOTH from the same fresh fixture each iteration -
+            # same discipline as main()'s own `pgrest.ROWS.update(ROWS)` -
+            # so a change this run writes in iteration 1 (e.g. the readiness
+            # row, successfully written since only SEEN_TABLE failed that
+            # time) can't make iteration 2 see nothing left to report.
+            ROWS.clear()
+            ROWS.update(fresh_rows())
+            pgrest.ROWS.clear()
+            pgrest.ROWS.update(ROWS)
+
+            company_profiles.RestClient = lambda url, key, _t=fail_table: FailingSeenClient(_t)
+            recorded = []
+            real_record = daily_digest.system_alerts.record
+            daily_digest.system_alerts.record = lambda *a, **kw: recorded.append((a, kw))
+            tmp = tempfile.mkdtemp()
+            out_path = os.path.join(tmp, "digest.json")
+            sys.argv = ["daily_digest.py", "--mode", "live", "--out", out_path]
+            os.environ["NEXT_PUBLIC_SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "http://fake", "fake-key"
+            try:
+                digests = daily_digest.main()
+            except Exception as e:
+                check(False, f"a {fail_table} write failure must not crash main() ({type(e).__name__}: {e})")
+                continue
+            finally:
+                daily_digest.system_alerts.record = real_record
+            check(len(digests) == 1 and digests[0]["person"]["email"] == "nomsa@seenfail.example",
+                  f"the roster entry's digest is still built despite the {fail_table} write failing ({digests})")
+            check(os.path.exists(out_path), f"--out is still written despite the {fail_table} write failing")
+            check(any(fail_table in a[1] for a, kw in recorded),
+                  f"the {fail_table} failure is reported as its own alert, not swallowed silently ({recorded})")
+    finally:
+        ROWS.clear()
+        ROWS.update(original_rows)
+
+
 if __name__ == "__main__":
     test_submission_due_signals_survives_a_non_string_closing_date()
     test_submission_due_signals_uses_sast_calendar_day_not_a_naive_utc_slice()
     test_orphaned_field_provenance_owner_not_silently_dropped()
     test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_closing()
+    test_seen_store_write_failure_does_not_crash_the_whole_run()
     main()
