@@ -34,6 +34,14 @@ seed_supabase_opportunities.py writes them, watch_new_tenders.py prints them,
 daily_digest.py reports them.
 """
 import datetime
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+for p in (HERE, os.path.join(os.path.abspath(os.path.join(HERE, "..")), "alerts")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+import system_alerts  # noqa: E402
 
 FIT_RANK = {"strong_fit": 3, "possible": 2, "needs_review": 1, "not_a_fit": 0}
 FIT_VERDICTS = set(FIT_RANK)
@@ -143,7 +151,37 @@ def pending_digest_downgrades(client):
 
 
 def mark_digested(client, items):
+    """Marks each item's row as carried - but only if its `downgraded_at` is
+    still the one pending_digest_downgrades() actually read when this digest
+    was BUILT (QA pass, 2026-12-23, discovery rotation, 17th lap, Finding
+    624). This write used to filter on `id` alone, well after the item was
+    read: send_digest_emails.py only calls this once a digest is confirmed
+    sent, which can be minutes after pending_digest_downgrades() built it -
+    real time for watch_new_tenders.py's own next run to re-assess the SAME
+    opportunity a second time. flag_update() resets downgrade_digested_at to
+    None on every further downgrade specifically so it is picked up again -
+    but the id-only write stamped it straight back on regardless, silently
+    losing that second, never-actually-digested downgrade for good (excluded
+    from every later pending_digest_downgrades() read). Each item here
+    already carries its own `downgraded_at` (pending_digest_downgrades()'s own
+    dict shape) - filtering the PATCH on it means a row that moved on in that
+    window simply isn't touched, and stays correctly pending for the next
+    digest. Same "only touch the row that is genuinely still this call's own"
+    shape Finding 615 used for extract_cv_fields.py's fail_upload()."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    marked = 0
     for i in items:
-        client.update(TABLE, {"id": i["opportunity_id"]}, {"downgrade_digested_at": now})
-    return len(items)
+        filters = {"id": i["opportunity_id"]}
+        if i.get("downgraded_at") is not None:
+            filters["downgraded_at"] = i["downgraded_at"]
+        updated = client.update(TABLE, filters, {"downgrade_digested_at": now})
+        if updated:
+            marked += 1
+        else:
+            system_alerts.record(
+                "discovery_downgrade",
+                f"Could not mark discovered_opportunities {i['opportunity_id']} as digested - its "
+                "downgraded_at changed (a newer re-assessment landed) since this digest was built. Not "
+                "overwritten; the newer downgrade will be carried in the next digest instead.",
+                "warning")
+    return marked
