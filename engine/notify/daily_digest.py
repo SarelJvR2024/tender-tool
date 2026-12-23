@@ -891,8 +891,46 @@ def main():
                                  "error", exc=e)
 
     if mode == "live":
-        n = (watch_deadlines.save_seen_db(client, seen, seen_loaded, DIGEST_CONSUMER)
-             + save_readiness_seen_db(client, readiness_seen, readiness_loaded, owners))
+        # Finding 625 (compliance/reminders rotation, lap 42): these two seen-
+        # store writes used to run unguarded, OUTSIDE any try/except, between
+        # all of this run's real work (document_expiry/tender_tasks/
+        # readiness_changes/tender_updates/reassessed/listing_changes - every
+        # one of which already has its own "a failure must not cost anyone
+        # the rest of their digest" isolation above) and the per-person digest
+        # loop below. A transient Supabase failure writing EITHER seen table -
+        # a timeout, a dropped connection, a 5xx - raised straight out of
+        # main() with nothing to catch it, which meant the digests loop never
+        # ran at all: every already-computed signal for every company on the
+        # platform was thrown away and NOBODY got a digest email that day.
+        # Lap 41 (PR #566) flagged this exact call site but judged a crash
+        # here "low severity... a harmless duplicate re-report" - true only
+        # for what the seen-store write itself would have recorded, not for
+        # the real consequence, which is a same-day outage of the whole
+        # digest for every person and every company, not a duplicate report
+        # next run. Matches this review's "crash-before-real-work" bug class
+        # (the write sits ahead of the per-person loop the same way a
+        # pre-flight call sits ahead of a job-queue's real work elsewhere in
+        # this codebase). Split into two independent try/excepts, same
+        # convention as the tender_updates/reassessed/listing_changes guards
+        # just above, so one seen-store's failure doesn't also skip the
+        # other's write, and a failure here degrades to "report it again
+        # tomorrow" (genuinely harmless) instead of "nobody hears anything
+        # today".
+        n = 0
+        try:
+            n += watch_deadlines.save_seen_db(client, seen, seen_loaded, DIGEST_CONSUMER)
+        except Exception as e:
+            print(f"WARNING: deadline_reminders_seen could not be written ({e}) - "
+                  "today's items will be reported again tomorrow; digests continue.")
+            system_alerts.record("digest", f"The daily digest could not write deadline_reminders_seen: "
+                                 f"{type(e).__name__}: {e}", "error", exc=e)
+        try:
+            n += save_readiness_seen_db(client, readiness_seen, readiness_loaded, owners)
+        except Exception as e:
+            print(f"WARNING: {READINESS_TABLE} could not be written ({e}) - "
+                  "today's readiness changes will be reported again tomorrow; digests continue.")
+            system_alerts.record("digest", f"The daily digest could not write {READINESS_TABLE}: "
+                                 f"{type(e).__name__}: {e}", "error", exc=e)
         print(f"  Seen stores: deadline_reminders_seen ({DIGEST_CONSUMER}) + {READINESS_TABLE} - {n} row(s) written")
 
     digests, totals = [], {}
