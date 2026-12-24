@@ -181,11 +181,94 @@ def test_generated_heading_date_is_sast_anchored_not_naive_utc():
           heading_date == "2026-10-21", heading_date)
 
 
+def test_envelope_covers_failure_does_not_lose_the_whole_pack():
+    print("_make_envelope_covers_step(): a real make_envelope_covers.py failure (a disk-I/O error, a "
+          "future python-docx structural error) degrades to a warning, not an exception that would "
+          "lose the whole pack build")
+    # Finding 635 (standing QA/robustness review, SANRAL pack rotation, 39th lap, 2026-12-24):
+    # build_submission_pack()'s own "Envelope covers" step (make_envelope_covers.make_outer()/
+    # make_inner(), x3) had no try/except at all - the exact gap Finding 125 (2026-11-04) already
+    # named directly in its own writeup ("assemble_pack.py's own envelope-covers step has no
+    # try/except around it, unlike the file's own financial/C2.4 print step just above it, which
+    # already degrades gracefully on failure") but never actually closed: that pass, and the two
+    # later ones after it (Findings 364/544), each only fixed the SPECIFIC text-sanitization root
+    # cause of the day inside make_envelope_covers.py itself - never the structural gap. Live-
+    # reproduced against the real pipeline (harness_pack.run_pack_one, complete_co,
+    # R.334-030-2025.1F) with make_envelope_covers.make_outer monkeypatched to raise a plain
+    # OSError (a disk-full write, not a text problem at all): the real OSError propagated straight
+    # out of build_submission_pack(), discarding the already-built Technical workbook, Form B
+    # reports, Financial workbook and A-Forms bundle for the sake of three cosmetic cover sheets.
+    real_outer = ap.make_envelope_covers.make_outer
+    real_inner = ap.make_envelope_covers.make_inner
+
+    def boom_outer(*a, **kw):
+        raise OSError("disk full while writing 00_Envelope_Cover_Outer.docx (simulated)")
+
+    ap.make_envelope_covers.make_outer = boom_outer
+    try:
+        covers, reason = ap._make_envelope_covers_step(
+            {"company": {"legal_name": "Acme"}}, None, "/tmp/forms_out", "R.334-030-2025/1F",
+            "NRA 2026/0073", "Some description", "2026-10-22", "11:00", None)
+        check("a real production failure is caught, not left to raise out of this function", True)
+        check("no covers dict is returned on failure", covers is None, covers)
+        check("a warning string is returned instead", isinstance(reason, str), reason)
+        check("the warning names the real failure so a human can act on it",
+              "OSError" in (reason or "") and "disk full" in (reason or ""), reason)
+        check("the warning says the rest of the pack is unaffected", "rest of the pack is unaffected" in (reason or ""), reason)
+    except Exception as e:
+        check("a real production failure is caught, not left to raise out of this function", False, f"{type(e).__name__}: {e}")
+    finally:
+        ap.make_envelope_covers.make_outer = real_outer
+
+    # A failure in either of the two make_inner() calls (envelope 1 or 2) must
+    # be caught too, not just make_outer()'s own.
+    def boom_inner(*a, **kw):
+        raise RuntimeError("could not render envelope 1 cover (simulated)")
+
+    ap.make_envelope_covers.make_inner = boom_inner
+    try:
+        covers, reason = ap._make_envelope_covers_step(
+            {"company": {"legal_name": "Acme"}}, None, "/tmp/forms_out", "R.334-030-2025/1F",
+            "NRA 2026/0073", "Some description", "2026-10-22", "11:00", None)
+        check("a make_inner() failure is caught too, not left to raise", covers is None and isinstance(reason, str), reason)
+    except Exception as e:
+        check("a make_inner() failure is caught too, not left to raise", False, f"{type(e).__name__}: {e}")
+    finally:
+        ap.make_envelope_covers.make_inner = real_inner
+
+    # Happy path: a genuinely successful build returns the real covers dict, no warning.
+    calls = []
+
+    def ok_outer(*a, **kw):
+        calls.append(("outer", a, kw))
+        return "/tmp/forms_out/00_Envelope_Cover_Outer.docx"
+
+    def ok_inner(*a, **kw):
+        calls.append(("inner", a, kw))
+        return f"/tmp/forms_out/0{a[-2]}_Envelope_Cover.docx"
+
+    ap.make_envelope_covers.make_outer = ok_outer
+    ap.make_envelope_covers.make_inner = ok_inner
+    try:
+        covers, reason = ap._make_envelope_covers_step(
+            {"company": {"legal_name": "Acme"}}, None, "/tmp/forms_out", "R.334-030-2025/1F",
+            "NRA 2026/0073", "Some description", "2026-10-22", "11:00", ["20 Shoreward Drive"])
+        check("a genuinely successful build returns no warning at all", reason is None, reason)
+        check("...and the real covers dict, with all three keys", covers is not None
+              and set(covers) == {"outer", "technical", "financial"}, covers)
+        check("make_outer()/make_inner() were called with the real delivery address, unchanged",
+              all(kw.get("delivery_address") == ["20 Shoreward Drive"] for _, _, kw in calls), calls)
+    finally:
+        ap.make_envelope_covers.make_outer = real_outer
+        ap.make_envelope_covers.make_inner = real_inner
+
+
 def main():
     test_check_template_no_baseline_match_mismatch_and_corrupted_baseline()
     test_check_template_refuses_an_unfillable_family()
     test_check_template_surfaces_fingerprint_warnings_not_just_discards_them()
     test_generated_heading_date_is_sast_anchored_not_naive_utc()
+    test_envelope_covers_failure_does_not_lose_the_whole_pack()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
