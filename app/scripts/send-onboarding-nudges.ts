@@ -115,7 +115,35 @@ export async function unsubscribeUrlFor(supabase: SupabaseService, userId: strin
   return `${appUrl}/api/unsubscribe?token=${encodeURIComponent(token as string)}`;
 }
 
-async function sendToRecipients(
+/**
+ * Sends one already-built onboarding/trial-lifecycle nudge to every one of
+ * a company's own recipients, each recipient isolated from the others.
+ *
+ * Finding 633 (standing solution-architect review, notify rotation): before
+ * this fix, this loop had no per-recipient isolation at all - unlike every
+ * sibling notify sender script's own per-recipient loop (Findings 623, 630).
+ * idempotencyKeyFor() already gives each recipient their own one-time-ever
+ * claim key (never shared across recipients the way those 2 findings'
+ * shape was), so this was never caught by that bug class's own grep - but
+ * the underlying claim_notification()/record_notification_sent() rpc()
+ * call inside sendNotification() can still genuinely reject rather than
+ * resolve to a wrapped `{data, error}` response on a real network failure,
+ * the same established fact every sibling isolation fix in this window
+ * relies on. One recipient's own sendNotification() call throwing used to
+ * abort this whole loop, so every OTHER recipient of the SAME company,
+ * still left to iterate, never even got their own unsubscribeUrlFor()/
+ * sendNotification() attempted that run - not merely delayed: Finding 616's
+ * own per-company try/catch (runVaultKickstart()/runFirstTender()/
+ * runTrialDay7()/runTrialExpiring48h()/runTrialExpired(), each calling this
+ * function once per company) only stops ONE broken company from taking out
+ * every OTHER company; it does nothing for a second recipient at the SAME
+ * company that this loop never reached. Worst case:
+ * trialDay7Candidates()'s own exact-day match (daysUntil(trial_ends_at)
+ * === 7), not a retried window, means a skipped-this-way recipient never
+ * gets the trial_day_7_milestone nudge at all - there is no tomorrow to
+ * retry it on.
+ */
+export async function sendToRecipients(
   supabase: SupabaseService,
   recipients: Recipient[],
   companyId: string,
@@ -126,17 +154,21 @@ async function sendToRecipients(
 ): Promise<number> {
   let sent = 0;
   for (const r of recipients) {
-    const unsubscribeUrl = await unsubscribeUrlFor(supabase, r.userId, appUrl);
-    const email = buildEmail(unsubscribeUrl);
-    const result = await sendNotification(supabase, {
-      idempotencyKey: idempotencyKeyFor(r.userId),
-      notificationType,
-      senderProfile: "system",
-      to: r.email,
-      email,
-      companyId,
-    });
-    if (result.outcome === "sent") sent++;
+    try {
+      const unsubscribeUrl = await unsubscribeUrlFor(supabase, r.userId, appUrl);
+      const email = buildEmail(unsubscribeUrl);
+      const result = await sendNotification(supabase, {
+        idempotencyKey: idempotencyKeyFor(r.userId),
+        notificationType,
+        senderProfile: "system",
+        to: r.email,
+        email,
+        companyId,
+      });
+      if (result.outcome === "sent") sent++;
+    } catch (e) {
+      console.error(`${notificationType} send failed for recipient ${r.userId} (company ${companyId}) - skipping, other recipients still attempted`, e);
+    }
   }
   return sent;
 }
