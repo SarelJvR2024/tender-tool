@@ -163,6 +163,19 @@ class FakeDB:
                 r.update(body)
             return matched
         if method == "POST":
+            # Real process_upload() POSTs onboarding_document_results with
+            # ?on_conflict=onboarding_upload_id - an upsert, not a bare
+            # insert. Modelled here the same way engine/cv/
+            # test_extract_cv_fields.py's own MemoryDb.request() already
+            # models the identical on_conflict=cv_upload_id shape for its
+            # true twin table, so a test can actually exercise the real
+            # overwrite-on-conflict behaviour instead of silently
+            # accumulating duplicate rows no live on_conflict would allow.
+            if resource == "onboarding_document_results" and "on_conflict" in qs:
+                existing = [r for r in rows if r.get("onboarding_upload_id") == body.get("onboarding_upload_id")]
+                if existing:
+                    existing[0].update(body)
+                    return [dict(existing[0])]
             rows.append(dict(body))
             return [body]
         raise ValueError(f"FakeDB does not support {method}")
@@ -456,6 +469,74 @@ def test_safe_update_alert_carries_company_id():
         check("the alert carries the upload's own company_id", ctx.get("company_id") == "c-safe-update", ctx)
 
 
+def test_process_upload_does_not_overwrite_a_fresher_result_from_a_stale_reclaimed_retry():
+    print("process_upload(): a worker whose claim was stale-reclaimed and retried while it was "
+          "still (slowly) working, not dead, must not silently overwrite a newer worker's own, "
+          "already-stored classification result when it finally finishes (Finding - see "
+          "QA-Edge-Case-Findings.md)")
+    # Sibling gap to Finding 622 (extract_cv_fields.py's own process_upload(),
+    # PR #570, open/unmerged) - the exact same shape, independently unfixed in
+    # this true twin file. The onboarding_document_results POST (on_conflict=
+    # onboarding_upload_id, an upsert) a few lines above the completion PATCH
+    # has no guard of its own, with or without Finding 607's still-open fix to
+    # that PATCH. Reachable with no crash required:
+    # app/app/company/document-scan/actions.ts's own retryOnboardingUpload()
+    # resets a genuinely 'classification_failed' upload straight back to
+    # 'classification_requested' (clearing the old claim) - exactly what a
+    # concurrent fail_stale_uploads() sweep produces for a worker that is
+    # merely slow, not dead (this file's own STALE_AFTER_MINUTES=10 is short
+    # against a real OCR fallback + LLM call). A brand-new worker then claims
+    # and correctly finishes the SAME upload while the original, slow worker
+    # is still mid-call - and when that original worker's own (stale) call
+    # finally returns, its unguarded POST silently clobbers the fresh
+    # worker's own, already-pending-review result with its own stale one.
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf",
+                 "original_filename": "doc.pdf", "status": "classification_requested"}])
+    stale_snapshot = dict(db.tables["onboarding_uploads"][0])  # captured before the race unfolds
+
+    FRESH_RESULT = ({"document_kind": "cidb_certificate", "document_kind_reason": "heading match",
+                     "fields": {"grade": "FRESH worker's own answer"}}, [], {"text_method": "native",
+                     "source_pages": 1, "source_text_chars": 10})
+    STALE_RESULT = ({"document_kind": "cidb_certificate", "document_kind_reason": "heading match",
+                     "fields": {"grade": "STALE worker's own superseded answer"}}, [], {"text_method": "native",
+                     "source_pages": 1, "source_text_chars": 10})
+
+    def slow_but_still_alive_extract(*a, **kw):
+        # The concurrent interleaving, injected at the one point this test can
+        # control: while THIS worker's own classify call is "in flight" (slow,
+        # not crashed), a stale-reclaim sweep + user Retry + a brand-new
+        # worker's own full, correct classification all happen and land first.
+        db.tables["onboarding_uploads"][0].update({"status": "classified", "classification_claimed_at": None,
+                                                    "classification_error": None,
+                                                    "classification_completed_at": "fresh-worker-time"})
+        db.tables["onboarding_document_results"] = [{
+            "id": "fresh-result", "onboarding_upload_id": "u1", "company_id": "co-1",
+            "review_status": "pending_review", **{k: v for k, v in zip(
+                ("document_kind", "document_kind_reason", "fields"),
+                (FRESH_RESULT[0]["document_kind"], FRESH_RESULT[0]["document_kind_reason"], FRESH_RESULT[0]["fields"]))},
+            "warnings": FRESH_RESULT[1],
+        }]
+        return STALE_RESULT  # THIS (stale) worker's own, now-superseded answer
+
+    original_db, original_extract = poj.supabase_request, cd.extract_from_file
+    poj.supabase_request = db
+    poj.storage_download = lambda *a, **k: None
+    cd.extract_from_file = slow_but_still_alive_extract
+    try:
+        poj.process_upload("url", "key", stale_snapshot, client_factory=lambda: object())
+    finally:
+        poj.supabase_request, cd.extract_from_file = original_db, original_extract
+
+    result = db.tables["onboarding_document_results"][0]
+    upload = db.tables["onboarding_uploads"][0]
+    check("the fresher worker's own result must survive untouched - it was clobbered by the stale "
+          f"worker's own superseded answer instead ({result['fields']})",
+          result["fields"] == {"grade": "FRESH worker's own answer"})
+    check("the upload row itself is still correctly 'classified' (by the fresh worker, not "
+          "resurrected with the stale worker's own completion_at/error)",
+          upload["status"] == "classified")
+
+
 def test_process_upload_happy_path_writes_classified_with_every_result_field():
     db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
                  "status": "classification_requested"}])
@@ -628,6 +709,7 @@ def main():
     test_fail_stale_uploads_survives_a_self_heal_write_failure()
     test_fail_stale_uploads_survives_a_mark_failed_write_failure()
     test_safe_update_alert_carries_company_id()
+    test_process_upload_does_not_overwrite_a_fresher_result_from_a_stale_reclaimed_retry()
     test_process_upload_happy_path_writes_classified_with_every_result_field()
     test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly()
     test_process_upload_classification_failed_marks_the_row_failed_without_raising()
