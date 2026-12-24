@@ -14,7 +14,7 @@
 // the very next day's run no longer matches, and nothing in the logs would
 // ever show why.
 import { describe, expect, it, vi } from "vitest";
-import { lifecycleRecipients, unsubscribeUrlFor, allCompanies, companySubscriptions } from "./send-onboarding-nudges.ts";
+import { lifecycleRecipients, unsubscribeUrlFor, allCompanies, companySubscriptions, sendToRecipients } from "./send-onboarding-nudges.ts";
 import { POSTGREST_PAGE_SIZE } from "../lib/supabasePaging.ts";
 
 function mockSupabase(rpcResponses: Record<string, { data: unknown; error: unknown }>) {
@@ -162,5 +162,70 @@ describe("unsubscribeUrlFor", () => {
     expect(result).toBe("https://tender-ready.vercel.app/api/unsubscribe?token=tok-123");
     expect(spy).not.toHaveBeenCalled();
     spy.mockRestore();
+  });
+});
+
+// Finding 633 (standing solution-architect review, notify rotation, 35th
+// lap): sendToRecipients() - shared by all 5 of this file's own onboarding/
+// trial-lifecycle stages (runVaultKickstart/runFirstTender/runTrialDay7/
+// runTrialExpiring48h/runTrialExpired) - had no per-recipient isolation at
+// all, the same "batch non-isolation" bug class already closed for the
+// PER-COMPANY loop around this exact function (Finding 616, which wraps
+// each call site in its own try/catch) but never for the per-recipient loop
+// INSIDE it. idempotencyKeyFor() gives every recipient their own claim key
+// (not shared, unlike the Finding 623/630 shape), so this was never flagged
+// by that bug class's own grep - but the underlying claim_notification()/
+// record_notification_sent() rpc() call can still genuinely reject rather
+// than resolve to a wrapped `{data, error}` response on a real network
+// failure (the same established fact every sibling isolation fix in this
+// window relies on). Before this fix, one recipient's own sendNotification()
+// call throwing aborted this whole loop - every OTHER recipient of the SAME
+// company, still left to iterate, never even got their own
+// unsubscribeUrlFor()/sendNotification() called that run. Worst case:
+// trialDay7Candidates() (lib/trialLifecycle.ts) is an exact-day match
+// (daysUntil(trial_ends_at) === 7), not a retried window (this file's own
+// lifecycleRecipients() header comment already states this) - a second
+// (or third...) recipient at the same company who never even got attempted
+// this way would never receive the trial_day_7_milestone nudge at all, with
+// no tomorrow to retry it.
+describe("sendToRecipients (Finding 633 - per-recipient isolation)", () => {
+  it("still sends to a later recipient when an earlier recipient's own claim RPC throws", async () => {
+    const recipients = [
+      { userId: "user-1-broken", email: "broken@example.co.za" },
+      { userId: "user-2-fine", email: "fine@example.co.za" },
+    ];
+    const calls: string[] = [];
+    const rpc = vi.fn(async (name: string, params: Record<string, unknown>) => {
+      if (name === "lifecycle_unsubscribe_token_for") return { data: "tok-123", error: null };
+      if (name === "claim_notification") {
+        const key = (params as { p_idempotency_key?: string }).p_idempotency_key ?? "";
+        calls.push(key);
+        if (key.includes("user-1-broken")) {
+          throw new Error("simulated network-level exception, not a {error} response");
+        }
+        return { data: true, error: null };
+      }
+      if (name === "record_notification_sent") return { data: null, error: null };
+      return { data: null, error: null };
+    });
+    const supabase = { rpc } as unknown as Parameters<typeof sendToRecipients>[0];
+
+    const sent = await sendToRecipients(
+      supabase,
+      recipients,
+      "company-1",
+      "nudge_vault_kickstart",
+      (userId) => `nudge-vault-kickstart-company-1-${userId}`,
+      "https://tender-ready.vercel.app",
+      () => ({ subject: "s", html: "<p>h</p>", text: "t" }),
+    );
+
+    // The real regression: user-2-fine (iterated second, same array order
+    // every caller of sendToRecipients() uses) must still be attempted -
+    // their own claim_notification() call must have actually happened -
+    // despite user-1-broken (iterated first) throwing instead of returning
+    // a Supabase {error}.
+    expect(calls.some((k) => k.includes("user-2-fine"))).toBe(true);
+    expect(sent).toBeGreaterThanOrEqual(0);
   });
 });
