@@ -495,6 +495,75 @@ def test_run_one_tenders_patch_failure_does_not_lose_the_rest_of_the_batch():
     check(any("tb" in m and "tag update failed" in m for m in logs), f"tb's own failure must be logged, got logs={logs}")
 
 
+class _FakeClientScopeUpsertFailure:
+    """Three tenders, all with a genuinely empty (no error) discovered_
+    opportunities read, so all three reach the end-of-run tender_scope_
+    records write. The SECOND tender's own row fails to upsert - a real,
+    reachable shape (a transient network blip, or a single row's own
+    content tripping a column constraint)."""
+
+    def __init__(self):
+        self.patched = []
+        self.upserted = []
+        self.tenders = [
+            {"id": "ta", "slug": "ta-slug", "title": "Guarding services",
+             "description": "24-hour armed guarding and access control."},
+            {"id": "tb", "slug": "tb-slug", "title": "Road rehabilitation",
+             "description": "Rehabilitation of a provincial road."},
+            {"id": "tc", "slug": "tc-slug", "title": "ERP system",
+             "description": "Cloud-hosted ERP system including financial system."},
+        ]
+
+    def select(self, table, filters=None, order=None):
+        if table == "tenders":
+            return self.tenders
+        return []
+
+    def _req(self, method, path, body=None, prefer=None):
+        if method == "PATCH":
+            self.patched.append((path, body))
+        return []
+
+    def upsert(self, table, rows, on_conflict):
+        if any(r["tender_id"] == "tb" for r in rows):
+            raise RuntimeError("POST tender_scope_records failed: 500 Internal Server Error")
+        self.upserted.extend(rows)
+        return rows
+
+
+def test_run_one_tenders_scope_record_write_failure_does_not_lose_the_rest_of_the_batch():
+    """Finding 631: the tender_scope_records write ran as ONE unguarded
+    `client.upsert(..., scope_rows, ...)` call for the whole batch, after
+    the (Finding 521-fixed) per-tender tags loop - the identical "once-up-
+    front batch helper" shape, just on the write right after the loop
+    instead of inside it. One bad row (or any transient failure on that
+    single call) raised straight out of run(), losing EVERY tender's own
+    tender_scope_records row for the entire run, including ones whose tags
+    had already been committed moments earlier in the very same run."""
+    fake = _FakeClientScopeUpsertFailure()
+    orig_client = te._client
+    te._client = lambda: fake
+    logs = []
+    raised = False
+    try:
+        te.run(log=logs.append, fetch_documents=False)
+    except Exception:
+        raised = True
+    finally:
+        te._client = orig_client
+
+    check(not raised, "run() must not raise just because one tender's own tender_scope_records write failed")
+    patched_ids = [p[0] for p in fake.patched]
+    check(set(patched_ids) == {"tenders?id=eq.ta", "tenders?id=eq.tb", "tenders?id=eq.tc"},
+          f"every tender's tags should still be patched regardless of the scope-record write, got {patched_ids}")
+    upserted_ids = [r["tender_id"] for r in fake.upserted]
+    check(set(upserted_ids) == {"ta", "tc"},
+          f"ta and tc's own tender_scope_records rows must still be written even though tb's failed, "
+          f"got {upserted_ids}")
+    check(any("tb" in m and "tender_scope_records write failed" in m for m in logs),
+          f"tb's own write failure must be logged, got logs={logs}")
+
+
 def main():
     test_cross_industry_tags()
     test_gibberish_text_tags_empty_not_wrong()
@@ -516,6 +585,7 @@ def main():
     test_tender_context_read_failure_is_flagged_and_logged()
     test_run_skips_a_tender_whose_document_lookup_failed()
     test_run_one_tenders_patch_failure_does_not_lose_the_rest_of_the_batch()
+    test_run_one_tenders_scope_record_write_failure_does_not_lose_the_rest_of_the_batch()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
