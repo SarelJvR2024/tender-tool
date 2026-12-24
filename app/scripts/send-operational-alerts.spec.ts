@@ -120,6 +120,45 @@ describe("runPrintCutoff", () => {
     // the claim call below would never happen.
     expect(supabase.calls.some((c) => c.name === "record_operational_alert_sent")).toBe(true);
   });
+
+  // Finding 630 (standing QA/robustness review, notify rotation): same bug
+  // class/shape as Finding 623 (send-returnables-digest.ts/
+  // send-deadline-reminders.ts/send-compliance-digest.ts/
+  // send-discovered-tenders.ts) - record_operational_alert_sent() above is
+  // a ONE-TIME-EVER claim per (tender, company, "48h"), shared across
+  // every one of this company's own recipients, not claimed per
+  // recipient. Before this fix, one recipient's own record_notification_sent()
+  // call throwing aborted the whole sendTo loop, so every OTHER recipient
+  // never even got sendTransactionalEmail() called - a real missed
+  // print/transit-cutoff email, permanently (the claim is already spent).
+  it("still attempts recipient b when recipient a's own record_notification_sent() call throws", async () => {
+    const calls: Call[] = [];
+    const rpc = vi.fn(async (name: string, params?: Record<string, unknown>) => {
+      calls.push({ name, kind: "rpc" });
+      if (name === "company_notification_recipients") {
+        return { data: [{ email: "a@reviewer-civils.co.za", daily_digest_opt_in: true }, { email: "b@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      }
+      if (name === "record_operational_alert_sent") return { data: true, error: null };
+      if (name === "record_notification_sent") {
+        if (params?.p_recipient_email === "a@reviewer-civils.co.za") throw new Error("ECONNRESET");
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => {
+      calls.push({ table, kind: "from" });
+      return makeBuilder(table === "tender_packs" ? [pack] : []);
+    });
+    const supabase = { rpc, from, calls } as unknown as { rpc: typeof rpc; from: typeof from; calls: Call[] };
+
+    await runPrintCutoff(supabase as never, "https://app.example", baseOpts, []);
+    void calls;
+
+    // The real bug: recipient b's own send/log was never even attempted.
+    const rpcCalls = rpc.mock.calls.filter((c) => c[0] === "record_notification_sent");
+    const toB = rpcCalls.filter((c) => (c[1] as Record<string, unknown>).p_recipient_email === "b@reviewer-civils.co.za");
+    expect(toB.length).toBe(1);
+  });
 });
 
 describe("runBriefingReminders", () => {
@@ -215,6 +254,29 @@ describe("runBriefingReminders", () => {
     expect(result.candidates).toBe(1);
     expect(supabase.calls.some((c) => c.name === "record_operational_alert_sent")).toBe(true);
   });
+
+  // Finding 630: same shape as runPrintCutoff's own regression test above.
+  it("still attempts recipient b when recipient a's own record_notification_sent() call throws", async () => {
+    const rpc = vi.fn(async (name: string, params?: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") {
+        return { data: [{ email: "a@reviewer-civils.co.za", daily_digest_opt_in: true }, { email: "b@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      }
+      if (name === "record_operational_alert_sent") return { data: true, error: null };
+      if (name === "record_notification_sent") {
+        if (params?.p_recipient_email === "a@reviewer-civils.co.za") throw new Error("ECONNRESET");
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => makeBuilder(table === "tenders" ? [tender] : []));
+    const supabase = { rpc, from } as unknown as { rpc: typeof rpc; from: typeof from };
+
+    await runBriefingReminders(supabase as never, "https://app.example", baseOpts, []);
+
+    const rpcCalls = rpc.mock.calls.filter((c) => c[0] === "record_notification_sent");
+    const toB = rpcCalls.filter((c) => (c[1] as Record<string, unknown>).p_recipient_email === "b@reviewer-civils.co.za");
+    expect(toB.length).toBe(1);
+  });
 });
 
 describe("runClarificationWindow", () => {
@@ -294,5 +356,28 @@ describe("runClarificationWindow", () => {
     const result = await runClarificationWindow(supabase as never, "https://app.example", { ...baseOpts, dryRun: true }, dryRunRows as never);
     expect(result.candidates).toBe(manyTasks.length);
     expect(dryRunRows.length).toBe(manyTasks.length);
+  });
+
+  // Finding 630: same shape as runPrintCutoff's own regression test above.
+  it("still attempts recipient b when recipient a's own record_notification_sent() call throws", async () => {
+    const rpc = vi.fn(async (name: string, params?: Record<string, unknown>) => {
+      if (name === "company_notification_recipients") {
+        return { data: [{ email: "a@reviewer-civils.co.za", daily_digest_opt_in: true }, { email: "b@reviewer-civils.co.za", daily_digest_opt_in: true }], error: null };
+      }
+      if (name === "record_operational_alert_sent") return { data: true, error: null };
+      if (name === "record_notification_sent") {
+        if (params?.p_recipient_email === "a@reviewer-civils.co.za") throw new Error("ECONNRESET");
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    });
+    const from = vi.fn((table: string) => makeBuilder(table === "tender_tasks" ? [task] : []));
+    const supabase = { rpc, from } as unknown as { rpc: typeof rpc; from: typeof from };
+
+    await runClarificationWindow(supabase as never, "https://app.example", baseOpts, []);
+
+    const rpcCalls = rpc.mock.calls.filter((c) => c[0] === "record_notification_sent");
+    const toB = rpcCalls.filter((c) => (c[1] as Record<string, unknown>).p_recipient_email === "b@reviewer-civils.co.za");
+    expect(toB.length).toBe(1);
   });
 });
