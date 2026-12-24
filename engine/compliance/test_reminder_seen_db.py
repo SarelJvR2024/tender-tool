@@ -136,6 +136,58 @@ def part1():
     two_runs(lambda: mem, lambda: mem.tables.get("deadline_reminders_seen", []), "in-memory")
 
 
+class FailingChunkClient:
+    """An in-memory stand-in whose upsert() raises on one specific call
+    number (1-based), used to model a transient Supabase failure partway
+    through save_seen_db()'s own chunked write."""
+
+    def __init__(self, fail_on):
+        self.calls = 0
+        self.fail_on = fail_on
+
+    def upsert(self, table, rows, on_conflict):
+        self.calls += 1
+        if self.calls == self.fail_on:
+            raise RuntimeError("simulated transient Supabase failure")
+        return rows
+
+
+def part1_chunk_isolation():
+    """Standing QA pass (compliance/reminders rotation, 43rd lap, Finding
+    632): save_seen_db() chunks its upsert into batches of 200 with no
+    try/except around each chunk's own client.upsert() call - the same gap
+    engine/discovery/watch_new_tenders.save_seen_db() was fixed for
+    (Finding 610), never propagated to this sibling.
+
+    Reproduced directly against the real, unmodified function: a fake
+    client whose upsert() raises on exactly the 2nd of 3 chunks (450 keys)
+    used to propagate straight out, so the 3rd chunk's 50 rows - which had
+    no problem of their own - were never even attempted. After the fix:
+    the 2 good chunks' 250 rows are written, one alert names the failed
+    chunk, and the failed chunk's own keys are correctly excluded from
+    `loaded` (retried, not silently skipped, next run)."""
+    print("\nsave_seen_db(): one bad chunk does not stop every OTHER chunk from writing")
+    import system_alerts
+    seen = {f"key{i}": {"first_seen": "2026-01-01", "kind": "document", "company_id": f"co-{i}"}
+            for i in range(450)}
+    client = FailingChunkClient(fail_on=2)
+    recorded = []
+    real_record = system_alerts.record
+    system_alerts.record = lambda *a, **kw: recorded.append((a, kw))
+    try:
+        written = wd.save_seen_db(client, seen, set(), "daily_digest")
+    finally:
+        system_alerts.record = real_record
+    check(client.calls == 3, f"all 3 chunks are attempted, not just the 2 before the failure ({client.calls})")
+    check(written == 250, f"the 2 successful chunks' 250 rows are written, not discarded ({written})")
+    check(len(recorded) == 1, f"exactly one alert recorded for the failed chunk ({recorded})")
+    if recorded:
+        args = recorded[0][0]
+        check(args[0] == "deadlines", f"alert area is 'deadlines' ({args[0]!r})")
+        check("1 chunk(s)" in args[1] and "200 row(s)" in args[1],
+              f"alert names exactly the failed chunk's own size ({args[1]!r})")
+
+
 def part2(psql):
     import daily_digest
     from test_manual_intake import Client
@@ -214,6 +266,7 @@ if __name__ == "__main__":
     import tempfile
     OUT = tempfile.mkdtemp()
     part1()
+    part1_chunk_isolation()
     psql = os.environ.get("REMINDER_PSQL")
     if psql:
         part2(psql)
