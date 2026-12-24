@@ -513,6 +513,81 @@ def test_process_upload_setup_error_releases_and_reraises_but_transient_error_re
     check("...but DOES raise out of process_upload", raised is True)
 
 
+def test_process_upload_catches_the_cvx_base_class_too_not_just_cds_own_subclass():
+    """Standing QA/robustness review: classify_documents.py's own
+    SetupError/TransientError (cd.SetupError/cd.TransientError) are
+    subclasses of extract_cv_fields.py's (cvx.SetupError/cvx.TransientError)
+    - `class SetupError(cvx.SetupError): pass`. But cd.default_llm_client()
+    is a bare `return cvx.default_llm_client()` passthrough, and
+    process_onboarding_jobs.py's own storage_download() wraps
+    extract_cv_fields.storage_download() directly - BOTH raise the cvx.*
+    BASE class, never the cd.* subclass. `except (cd.SetupError,
+    cd.TransientError)` used to only match the narrower subclass (isinstance
+    only works superclass<-subclass, not the reverse), so a raw cvx.*
+    exception from either of those two real call sites fell through into
+    the generic `except Exception` below instead - permanently marking the
+    upload 'classification_failed' ("upload this file again") on a missing
+    API key or a storage network blip, rather than leaving/releasing it
+    queued for an automatic retry once the real cause clears. The sibling
+    test right above this one already covers the cd.* subclass directly -
+    this one is the real, reachable path that actually broke."""
+    def _run(exc_cls):
+        db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf",
+                     "original_filename": "doc.pdf", "status": "classification_requested"}])
+        original_db = poj.supabase_request
+        poj.supabase_request = db
+        try:
+            raised = False
+            try:
+                poj.process_upload("url", "key", db.tables["onboarding_uploads"][0],
+                                   client_factory=lambda: (_ for _ in ()).throw(exc_cls("boom")))
+            except exc_cls:
+                raised = True
+        finally:
+            poj.supabase_request = original_db
+        return db.tables["onboarding_uploads"][0]["status"], raised
+
+    status, raised = _run(poj.cvx.TransientError)
+    check("cvx.TransientError (base class) also releases the row back to 'classification_requested'",
+          status == "classification_requested", status)
+    check("...and does not raise out of process_upload", raised is False)
+
+    status, raised = _run(poj.cvx.SetupError)
+    check("cvx.SetupError (base class) also releases the row back to 'classification_requested'",
+          status == "classification_requested", status)
+    check("...but DOES raise out of process_upload (so poll_once() stops the whole pass)", raised is True)
+
+
+def test_poll_once_propagates_a_raw_cvx_setup_error_from_the_real_default_client_factory():
+    """End-to-end version of the test above: with no client_factory override
+    at all (poll_once()'s own real default, cd.default_llm_client), a
+    missing ANTHROPIC_API_KEY must leave the queued upload untouched
+    (classification_requested) and stop the whole pass - exactly the
+    contract this module's own docstring promises ("nobody has to re-upload
+    once a key is set"). Confirmed broken before this fix: poll_once()
+    returned normally (handled=1) with the row wrongly marked
+    classification_failed."""
+    real_key = os.environ.pop("ANTHROPIC_API_KEY", None)
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf",
+                 "original_filename": "doc.pdf", "status": "classification_requested"}])
+    original_db = poj.supabase_request
+    poj.supabase_request = db
+    try:
+        raised = False
+        try:
+            poj.poll_once("url", "key")
+        except poj.cvx.SetupError:
+            raised = True
+    finally:
+        poj.supabase_request = original_db
+        if real_key is not None:
+            os.environ["ANTHROPIC_API_KEY"] = real_key
+    row = db.tables["onboarding_uploads"][0]
+    check("a missing ANTHROPIC_API_KEY (the real default client_factory) stops the whole pass", raised is True)
+    check("...and leaves the queued upload untouched, not permanently failed",
+          row["status"] == "classification_requested" and row.get("classification_error") is None, row)
+
+
 def test_process_upload_classification_failed_marks_the_row_failed_without_raising():
     db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
                  "status": "classification_requested"}])
@@ -527,6 +602,34 @@ def test_process_upload_classification_failed_marks_the_row_failed_without_raisi
     check("process_upload returns True (handled, not a crash) on ClassificationFailed", result is True)
     check("status moves to classification_failed with the real reason",
           row["status"] == "classification_failed" and row.get("classification_error") == "not readable", row)
+
+
+def test_process_upload_also_catches_cvx_extraction_failed_not_just_cds_own_classification_failed():
+    """storage_download() (process_onboarding_jobs.py's own, which wraps
+    extract_cv_fields.storage_download() directly) raises cvx.ExtractionFailed
+    on a real HTTP error fetching the file from Storage (e.g. 404) - an
+    entirely independent class from this module's own
+    cd.ClassificationFailed, not a subclass of it. Before this fix, that fell
+    through to the generic `except Exception` below, which still correctly
+    marks the row failed but with a misleading 'unexpected error
+    (ExtractionFailed)' message instead of storage_download()'s own clear,
+    customer-facing reason."""
+    db = FakeDB([{"id": "u1", "company_id": "co-1", "storage_path": "co-1/doc.pdf", "original_filename": "doc.pdf",
+                 "status": "classification_requested"}])
+    original_db, original_download = poj.supabase_request, poj.storage_download
+    poj.supabase_request = db
+    poj.storage_download = lambda *a, **k: (_ for _ in ()).throw(
+        poj.cvx.ExtractionFailed("The uploaded file couldn't be fetched from storage (404). Upload it again."))
+    try:
+        result = poj.process_upload("url", "key", db.tables["onboarding_uploads"][0], client_factory=lambda: object())
+    finally:
+        poj.supabase_request, poj.storage_download = original_db, original_download
+    row = db.tables["onboarding_uploads"][0]
+    check("process_upload returns True (handled, not a crash) on cvx.ExtractionFailed", result is True)
+    check("status moves to classification_failed with storage_download()'s own real reason, not a generic one",
+          row["status"] == "classification_failed"
+          and row.get("classification_error") == "The uploaded file couldn't be fetched from storage (404). Upload it again.",
+          row)
 
 
 def test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails():
@@ -630,7 +733,10 @@ def main():
     test_safe_update_alert_carries_company_id()
     test_process_upload_happy_path_writes_classified_with_every_result_field()
     test_process_upload_setup_error_releases_and_reraises_but_transient_error_releases_quietly()
+    test_process_upload_catches_the_cvx_base_class_too_not_just_cds_own_subclass()
+    test_poll_once_propagates_a_raw_cvx_setup_error_from_the_real_default_client_factory()
     test_process_upload_classification_failed_marks_the_row_failed_without_raising()
+    test_process_upload_also_catches_cvx_extraction_failed_not_just_cds_own_classification_failed()
     test_poll_once_does_not_abort_the_whole_pass_when_one_uploads_claim_fails()
     test_poll_once_still_propagates_setup_error()
     test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()

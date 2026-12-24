@@ -38,6 +38,33 @@ from poll_loop import poll_forever, DEFAULT_INTERVAL_SECONDS, system_alerts  # n
 from process_cv_jobs import supabase_request  # noqa: E402  (same REST helper, same env vars)
 from extract_cv_fields import storage_download as _storage_download  # noqa: E402  (same Storage download helper)
 import classify_documents as cd  # noqa: E402
+# classify_documents.py's own SetupError/TransientError are subclasses of
+# these (`class SetupError(cvx.SetupError): pass` etc.) so that its own
+# call_llm() raises the cd.* name - but storage_download() above is
+# extract_cv_fields.py's OWN function, imported directly, not wrapped by
+# classify_documents.py at all: its missing-key path (cd.default_llm_client()
+# is a bare `return cvx.default_llm_client()` passthrough, never translating
+# the exception) and its network-failure path (see that function's own fix,
+# same QA pass) both raise the cvx.* BASE class, never the cd.* subclass.
+# `except (cd.SetupError, cd.TransientError)` below used to only match the
+# narrower subclass, which a cvx.* base-class instance never satisfies
+# (isinstance only works superclass<-subclass, not the other way): a missing
+# ANTHROPIC_API_KEY, or a storage timeout/connection failure, fell through
+# every specific except clause in process_upload() below into the generic
+# `except Exception` instead, permanently marking EVERY queued upload
+# 'classification_failed' ("upload this file again or file it manually")
+# rather than leaving them queued/retried - exactly the resurrection-proof,
+# re-queue-on-setup-problem behaviour this module's own docstring promises
+# ("nobody has to re-upload once a key is set"). It also meant poll_once()'s
+# own `except cd.SetupError: raise` (and run()'s matching handler) never
+# fired either, so a missing key silently exited 0, not 1. Confirmed real by
+# reproducing it directly: with no ANTHROPIC_API_KEY set, every pending
+# onboarding_upload in a 1-row queue was marked classification_failed instead
+# of staying classification_requested, and poll_once() returned normally
+# instead of raising. Fixed by matching on the cvx.* base classes throughout
+# this file - a strict superset of the cd.* subclasses, so nothing already
+# correctly caught changes.
+import extract_cv_fields as cvx  # noqa: E402
 
 PAGE = 1000  # PostgREST's own db-max-rows cap on a response with no explicit
              # limit/offset (same cap Finding 252 fixed in process_general_jobs.py's
@@ -257,16 +284,28 @@ def process_upload(url, key, upload, client_factory=cd.default_llm_client):
         print(f"[classified] onboarding_upload {upload['id']}: {proposal['document_kind']} "
               f"({len(proposal['fields'])} field(s), {len(warnings)} warning(s))")
         return True
-    except (cd.SetupError, cd.TransientError) as e:
+    except (cvx.SetupError, cvx.TransientError) as e:
+        # Catches cvx.* directly (not just cd.SetupError/cd.TransientError,
+        # which are narrower subclasses) - see the import-time comment above
+        # for why: storage_download() and cd.default_llm_client()'s own
+        # passthrough both raise the cvx.* base class, never caught by the
+        # subclass alone.
         _safe_update(lambda: release_upload(url, key, upload), upload, "release back to the queue")
-        if isinstance(e, cd.SetupError):
+        if isinstance(e, cvx.SetupError):
             raise
         system_alerts.record("onboarding_scan", f"Onboarding document classification hit a temporary problem and "
                                                  f"will retry: {e}", "warning",
                              context={"onboarding_upload_id": upload["id"], "company_id": upload.get("company_id")})
         print(f"[retry] onboarding_upload {upload['id']}: {e}")
         return False
-    except cd.ClassificationFailed as e:
+    except (cd.ClassificationFailed, cvx.ExtractionFailed) as e:
+        # cvx.ExtractionFailed: storage_download()'s own HTTPError path
+        # (extract_cv_fields.py) is an independent class from this module's
+        # own cd.ClassificationFailed - same shape as the cvx.SetupError/
+        # TransientError gap above, caught here too so a genuinely expected,
+        # plain-words reason (e.g. "couldn't be fetched from storage (404)")
+        # reaches the customer instead of the generic "unexpected error"
+        # fallback below.
         _safe_update(lambda: fail_upload(url, key, upload, str(e)), upload, "mark as failed")
         alert_detail = f" ({e.detail})" if getattr(e, "detail", None) else ""
         system_alerts.record("onboarding_scan", f"Onboarding document classification refused an upload: {e}{alert_detail}", "warning",
@@ -321,7 +360,12 @@ def poll_once(url, key, quiet_when_empty=False, client_factory=cd.default_llm_cl
         try:
             if process_upload(url, key, up, client_factory=client_factory):
                 handled += 1
-        except cd.SetupError:
+        except cvx.SetupError:
+            # cvx.SetupError, not cd.SetupError - process_upload() re-raises
+            # the exact exception client_factory() raised, which for the
+            # real default (cd.default_llm_client() -> a bare
+            # cvx.default_llm_client() passthrough) is the cvx.* base class,
+            # not the cd.* subclass. See the import-time comment above.
             raise  # the whole bridge is broken (bad key, missing package) - not one bad item; let it propagate
         except Exception as e:
             system_alerts.record("onboarding_scan", f"Could not even attempt onboarding_upload {up['id']}: "
@@ -340,7 +384,7 @@ def run(loop=False, interval=DEFAULT_INTERVAL_SECONDS, max_cycles=None):
     if not loop:
         try:
             poll_once(url, key)
-        except cd.SetupError as e:
+        except cvx.SetupError as e:  # the cvx.* base class - see import-time comment above
             print(f"ERROR: {e}")
             return 1
         return 0

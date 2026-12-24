@@ -825,7 +825,32 @@ def storage_download(url, key, bucket, object_path, dest):
         with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as f:
             shutil.copyfileobj(r, f)
     except urllib.error.HTTPError as e:
+        if e.code >= 500:
+            # Storage's own server error, not "this file is genuinely
+            # missing/forbidden" - same 5xx-is-transient split call_llm()
+            # already makes for anthropic.APIStatusError, just missing here.
+            raise TransientError(f"Storage returned a server error ({e.code}) fetching the uploaded file; "
+                                 "will retry on the next pass.")
         raise ExtractionFailed(f"The uploaded file couldn't be fetched from storage ({e.code}). Upload it again.")
+    except OSError as e:
+        # Standing QA/robustness review: everything that ISN'T an HTTPError
+        # (a connect timeout, DNS failure, connection reset mid-download -
+        # urllib.error.URLError/socket.timeout/ConnectionError are all
+        # OSError subclasses) used to be uncaught here entirely, propagating
+        # straight past process_upload()'s own (SetupError, TransientError)
+        # and ExtractionFailed handlers into its generic "a bug, not a user
+        # problem" except-Exception branch - which permanently marks the
+        # upload extraction_failed ("upload the CV again") on what is really
+        # just a transient network blip, exactly the condition
+        # STALE_AFTER_MINUTES/release_upload()/TransientError exist to retry
+        # instead. Confirmed real by reproducing it directly: a storage
+        # download that raises TimeoutError left the upload permanently
+        # 'extraction_failed' rather than released back to
+        # 'extraction_requested'. process_onboarding_jobs.py's own
+        # storage_download() is a thin wrapper around this exact function, so
+        # the fix covers both pipelines.
+        raise TransientError(f"Could not reach storage to fetch the uploaded file ({type(e).__name__}: {e}); "
+                             "will retry on the next pass.")
 
 
 def claim_upload(url, key, upload):

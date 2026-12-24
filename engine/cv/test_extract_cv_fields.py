@@ -39,6 +39,11 @@ import urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import extract_cv_fields as x  # noqa: E402
+# Captured now, before test_queue()/etc. monkeypatch x.storage_download to an
+# in-memory stand-in and never restore it (an existing gap in this file's own
+# test isolation) - the storage_download()-specific tests below need the
+# REAL function regardless of what ran before them.
+REAL_STORAGE_DOWNLOAD = x.storage_download
 
 FAILS = []
 
@@ -717,6 +722,92 @@ def test_safe_update_alert_carries_company_id():
         check(ctx.get("company_id") == "c-safe-update", f"the alert carries the upload's own company_id ({ctx})")
 
 
+def test_storage_download_treats_connection_failures_as_transient_not_a_bug():
+    """Standing QA/robustness review: storage_download() used to catch only
+    urllib.error.HTTPError - a connect timeout, a DNS failure or a
+    connection reset mid-download (urllib.error.URLError/TimeoutError/
+    ConnectionError, all OSError subclasses) propagated straight out of it
+    uncaught. That skipped every one of process_upload()'s own specific
+    except clauses (SetupError/TransientError/ExtractionFailed) and landed
+    in its generic 'a bug, not a user problem' except-Exception branch,
+    which permanently marks the upload extraction_failed ('upload the CV
+    again') on what is really just a transient network blip - the exact
+    condition TransientError/release_upload() exist to retry automatically
+    instead. process_onboarding_jobs.py's own storage_download() is a thin
+    wrapper around this exact function, so this covers both pipelines."""
+    print("5e. storage_download(): a connection-level failure is TransientError, not an uncaught crash")
+
+    class _Boom:
+        def __init__(self, exc):
+            self.exc = exc
+        def __call__(self, *a, **kw):
+            raise self.exc
+
+    real_urlopen = x.urllib.request.urlopen
+    for exc, label in [(TimeoutError("timed out"), "TimeoutError"),
+                       (x.urllib.error.URLError("connection refused"), "URLError"),
+                       (ConnectionResetError("connection reset"), "ConnectionResetError")]:
+        x.urllib.request.urlopen = _Boom(exc)
+        try:
+            REAL_STORAGE_DOWNLOAD("http://fake", "k", "bucket", "obj", os.path.join(tempfile.mkdtemp(), "out"))
+            check(False, f"{label}: storage_download should have raised TransientError")
+        except x.TransientError as e:
+            check(label in str(e), f"{label}: raised TransientError naming the real cause ({e})")
+        except Exception as e:
+            check(False, f"{label}: raised {type(e).__name__} instead of TransientError - still uncaught ({e})")
+        finally:
+            x.urllib.request.urlopen = real_urlopen
+
+    # A real HTTPError (file genuinely missing/forbidden) is still the
+    # existing, permanent ExtractionFailed - unchanged by this fix.
+    class _FakeHTTPError(x.urllib.error.HTTPError):
+        def __init__(self, code):
+            super().__init__("http://fake", code, "not found", {}, None)
+        def read(self):
+            return b""
+    x.urllib.request.urlopen = _Boom(_FakeHTTPError(404))
+    try:
+        REAL_STORAGE_DOWNLOAD("http://fake", "k", "bucket", "obj", os.path.join(tempfile.mkdtemp(), "out"))
+        check(False, "404: should still raise ExtractionFailed")
+    except x.ExtractionFailed as e:
+        check("404" in str(e), f"a real 404 is still ExtractionFailed, not retried forever ({e})")
+    finally:
+        x.urllib.request.urlopen = real_urlopen
+
+    # A storage-side 5xx is Storage's own server error, not "this file is
+    # genuinely missing" - treated as transient, same split call_llm()
+    # already makes for anthropic.APIStatusError.
+    x.urllib.request.urlopen = _Boom(_FakeHTTPError(503))
+    try:
+        REAL_STORAGE_DOWNLOAD("http://fake", "k", "bucket", "obj", os.path.join(tempfile.mkdtemp(), "out"))
+        check(False, "503: should raise TransientError")
+    except x.TransientError as e:
+        check("503" in str(e), f"a storage 5xx is TransientError, not a permanent failure ({e})")
+    finally:
+        x.urllib.request.urlopen = real_urlopen
+
+
+def test_process_upload_releases_not_fails_on_a_storage_download_transient_error():
+    """End-to-end: process_upload() must release a storage-download
+    TransientError back to the queue (extraction_requested), not mark it
+    extraction_failed - same contract as the Anthropic API's own
+    TransientError path, now also covering the download step."""
+    print("5f. process_upload(): a storage-download TransientError releases the row, doesn't fail it")
+    db = MemoryDb({})
+    x.supabase_request = db.request
+    x.storage_download = lambda *a, **k: (_ for _ in ()).throw(
+        x.TransientError("Could not reach storage to fetch the uploaded file (TimeoutError: timed out); "
+                         "will retry on the next pass."))
+    base = {"company_id": "c1", "person_id": "p1", "mode": "ai_extract", "status": "extraction_requested",
+            "storage_path": "c1/people/p1/uploads/a.docx", "created_at": "1"}
+    db.tables["cv_uploads"] = [dict(base, id="u1")]
+    handled = x.process_upload("u", "k", db.tables["cv_uploads"][0], client_factory=lambda: object())
+    row = db.tables["cv_uploads"][0]
+    check(handled is False, "process_upload returns False (not handled - released for retry)")
+    check(row["status"] == "extraction_requested",
+          f"row is released back to the queue, not permanently failed ({row})")
+
+
 def test_ocr(docx_path, tmp):
     """EXPERIMENTAL OCR path (engine/ocr/scan_ocr.py). Needs tesseract; skipped
     (stated, not silently) where it isn't installed."""
@@ -851,6 +942,8 @@ def main():
         test_fail_stale_uploads_alerts_carry_company_id()
         test_fail_stale_uploads_survives_a_write_failure_reclaiming_one_stale_upload()
         test_safe_update_alert_carries_company_id()
+        test_storage_download_treats_connection_failures_as_transient_not_a_bug()
+        test_process_upload_releases_not_fails_on_a_storage_download_transient_error()
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
