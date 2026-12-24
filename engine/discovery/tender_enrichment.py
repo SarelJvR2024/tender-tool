@@ -732,11 +732,36 @@ def run(limit=None, all_tenders=False, fetch_documents=True, max_documents=3, lo
             tagged += 1
         except Exception as e:
             log(f"  tender {tid}: tag update failed, will retry next run: {type(e).__name__}: {e}")
-    if scope_rows:
-        client.upsert("tender_scope_records", scope_rows, "tender_id")
+    # QA pass, 2026-12-24 (discovery rotation, 18th lap, Finding 631): this
+    # used to be one single `client.upsert(..., scope_rows, ...)` call for
+    # the WHOLE batch, with no try/except at all - the same "once-up-front
+    # batch helper" shape Finding 521 just fixed a few lines above for the
+    # per-tender tags PATCH loop, just on the write AFTER that loop instead
+    # of inside it. One bad row (an oversized/invalid field on a single
+    # tender's scope_summary) or any transient connection failure on this
+    # one call raised straight out of run(), losing EVERY tender's
+    # tender_scope_records row for the entire run - not just the one tender
+    # that caused it - even though every tender's own expensive work
+    # (document fetch, BOQ parse, LLM scope call) had already completed, and
+    # even though the tags PATCH loop just above had already committed
+    # tags_updated_at for every one of them. Reproduced directly: a fake
+    # client whose upsert() raises loses both tenders' scope rows while
+    # both had already been tagged. Each row is now written on its own, so
+    # one tender's failure costs only that tender's row - exactly the same
+    # "every OTHER per-item failure in this module already degrades just
+    # that one item and keeps going" discipline Finding 521's own comment
+    # names.
+    written = 0
+    for row in scope_rows:
+        try:
+            client.upsert("tender_scope_records", [row], "tender_id")
+            written += 1
+        except Exception as e:
+            log(f"  tender {row['tender_id']}: tender_scope_records write failed, will retry next run: "
+                f"{type(e).__name__}: {e}")
     confirmed = sum(1 for r in scope_rows if r["confidence"] == "document_confirmed")
-    log(f"Updated tags on {tagged} of {len(tender_updates)} tender(s); wrote {len(scope_rows)} tender_scope_records row(s) "
-        f"({confirmed} document_confirmed, {len(scope_rows) - confirmed} heuristic).")
+    log(f"Updated tags on {tagged} of {len(tender_updates)} tender(s); wrote {written} of {len(scope_rows)} "
+        f"tender_scope_records row(s) ({confirmed} document_confirmed, {len(scope_rows) - confirmed} heuristic).")
 
 
 def counts(log=print):
