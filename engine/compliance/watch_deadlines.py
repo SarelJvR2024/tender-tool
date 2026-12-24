@@ -254,7 +254,24 @@ def load_seen_db(client, consumer=CONSUMER):
 def save_seen_db(client, seen, loaded, consumer=CONSUMER):
     """Writes every key the find_* functions recorded this run. Every entry
     carries its company_id (the row is per tenant); one without is skipped
-    with a message rather than guessed. Returns rows written."""
+    with a message rather than guessed. Returns rows written.
+
+    QA pass (compliance/reminders rotation, 43rd lap, Finding 632): each
+    200-row chunk's own upsert used to run with no try/except at all - a
+    transient failure on one chunk raised straight out of this function,
+    which (per main()'s own PR #573/Finding 625 fix) is now caught one
+    level up and no longer loses the whole run, but still meant every
+    chunk AFTER the failing one - rows with no problem of their own - was
+    never even attempted, needlessly widening tomorrow's duplicate-report
+    blast radius from "one bad chunk" to "that chunk plus every later
+    one". Confirmed real: a fake client whose upsert() raises on exactly
+    the 2nd of 3 chunks (450 keys) never attempted the 3rd chunk's 50
+    rows at all. Each chunk is now isolated, same idiom as
+    watch_new_tenders.save_seen_db()'s own Finding 610 fix for the
+    identical shape: a failed chunk's own keys are simply excluded from
+    `loaded` (correctly retried next run - a harmless duplicate reminder,
+    never a silent permanent loss), one alert names every failed chunk,
+    and every OTHER chunk still gets written this run."""
     rows = []
     for k, e in seen.items():
         if k in loaded or not isinstance(e, dict):
@@ -264,10 +281,26 @@ def save_seen_db(client, seen, loaded, consumer=CONSUMER):
             continue
         rows.append({"company_id": e["company_id"], "consumer": consumer, "seen_key": k,
                      "kind": e.get("kind") or "unknown", "first_seen": e.get("first_seen")})
+    written, failures = [], []
     for i in range(0, len(rows), 200):
-        client.upsert(SEEN_TABLE, rows[i:i + 200], "company_id,consumer,seen_key")
-    loaded.update(r["seen_key"] for r in rows)
-    return len(rows)
+        chunk = rows[i:i + 200]
+        try:
+            client.upsert(SEEN_TABLE, chunk, "company_id,consumer,seen_key")
+        except Exception as e:
+            failures.append((len(chunk), e))
+            continue
+        written.extend(chunk)
+    if failures:
+        total_failed = sum(n for n, _ in failures)
+        detail = "; ".join(f"{type(e).__name__}: {e}" for _, e in failures)
+        system_alerts.record(
+            "deadlines",
+            f"{len(failures)} chunk(s) ({total_failed} row(s)) failed writing to {SEEN_TABLE} (consumer "
+            f"{consumer!r}) this run - those items will be correctly reported again next run, not lost, "
+            f"but every OTHER chunk this run still wrote: {detail}",
+            "error")
+    loaded.update(r["seen_key"] for r in written)
+    return len(written)
 
 
 def days_until(date_str, today):

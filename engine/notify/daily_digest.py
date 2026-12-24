@@ -261,7 +261,22 @@ def save_readiness_seen_db(client, seen, loaded, owners):
     identical shape of problem (a seen entry nobody can attribute to a
     company). Matched here so an operator reading the run's output can
     actually see why one fewer row was written than changes were found,
-    instead of the write just silently being one short."""
+    instead of the write just silently being one short.
+
+    QA pass (compliance/reminders rotation, 43rd lap, Finding 632): each
+    200-row chunk's own upsert used to run with no try/except at all - the
+    identical gap just fixed in this module's own sibling,
+    watch_deadlines.save_seen_db() (Finding 632) and, before that,
+    engine/discovery/watch_new_tenders.save_seen_db() (Finding 610).
+    Confirmed real the same way: a fake client whose upsert() raises on
+    exactly the 2nd of 3 chunks never attempted the 3rd chunk's rows at
+    all, needlessly widening the next run's duplicate-report blast radius
+    from one bad chunk to that chunk plus every later one. Each chunk is
+    now isolated: a failed chunk's own rows are excluded from `loaded`
+    (retried next run - a harmless duplicate readiness-change line in
+    tomorrow's digest, never a silent permanent loss), one alert names
+    every failed chunk, and every OTHER chunk still gets written this
+    run."""
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     rows = []
     for k, v in seen.items():
@@ -271,10 +286,26 @@ def save_readiness_seen_db(client, seen, loaded, owners):
             print(f"  (seen key {k!r} has no company - not stored)")
             continue
         rows.append({"company_id": owners[k], "field_provenance_id": k.split("::", 1)[1], "status": v, "updated_at": now})
+    written, failures = [], []
     for i in range(0, len(rows), 200):
-        client.upsert(READINESS_TABLE, rows[i:i + 200], "company_id,field_provenance_id")
-    loaded.update({f"prov::{r['field_provenance_id']}": r["status"] for r in rows})
-    return len(rows)
+        chunk = rows[i:i + 200]
+        try:
+            client.upsert(READINESS_TABLE, chunk, "company_id,field_provenance_id")
+        except Exception as e:
+            failures.append((len(chunk), e))
+            continue
+        written.extend(chunk)
+    if failures:
+        total_failed = sum(n for n, _ in failures)
+        detail = "; ".join(f"{type(e).__name__}: {e}" for _, e in failures)
+        system_alerts.record(
+            "digest",
+            f"{len(failures)} chunk(s) ({total_failed} row(s)) failed writing to {READINESS_TABLE} this run - "
+            f"those readiness changes will be correctly reported again next run, not lost, but every OTHER "
+            f"chunk this run still wrote: {detail}",
+            "error")
+    loaded.update({f"prov::{r['field_provenance_id']}": r["status"] for r in written})
+    return len(written)
 
 
 # ---------------------------------------------------------------------------

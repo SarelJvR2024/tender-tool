@@ -449,6 +449,57 @@ def test_orphaned_field_provenance_owner_not_silently_dropped():
           f"...and that skip is now visible in the run's own output, not silent ({out!r})")
 
 
+def test_save_readiness_seen_db_chunk_failure_is_isolated_not_fatal():
+    """Standing QA pass (compliance/reminders rotation, 43rd lap, Finding
+    632): save_readiness_seen_db() chunks its upsert into batches of 200
+    with no try/except around each chunk's own client.upsert() call - the
+    identical gap just fixed in this module's own sibling,
+    watch_deadlines.save_seen_db() (same Finding), and before that
+    engine/discovery/watch_new_tenders.save_seen_db() (Finding 610).
+
+    Reproduced directly against the real, unmodified function with a fake
+    client whose upsert() raises on exactly the 2nd of 3 chunks (450 rows):
+    before the fix, the exception propagated straight out, and the 3rd
+    chunk's 50 rows - which had no problem of their own - were never even
+    attempted. After the fix: the two good chunks' 250 rows are written,
+    one alert names the failed chunk, and the failed chunk's own keys are
+    correctly excluded from `loaded` (so they're retried, not silently
+    skipped, next run)."""
+    print("\nsave_readiness_seen_db(): one bad chunk does not stop every OTHER chunk from writing")
+
+    class FailingChunkClient:
+        def __init__(self, fail_on):
+            self.calls = 0
+            self.fail_on = fail_on
+
+        def upsert(self, table, rows, on_conflict):
+            self.calls += 1
+            if self.calls == self.fail_on:
+                raise RuntimeError("simulated transient Supabase failure")
+            return rows
+
+    seen = {f"prov::fp-{i}": "missing" for i in range(450)}
+    owners = {f"prov::fp-{i}": f"co-{i}" for i in range(450)}
+    client = FailingChunkClient(fail_on=2)
+
+    recorded = []
+    real_record = daily_digest.system_alerts.record
+    daily_digest.system_alerts.record = lambda *a, **kw: recorded.append((a, kw))
+    try:
+        written = daily_digest.save_readiness_seen_db(client, seen, {}, owners)
+    finally:
+        daily_digest.system_alerts.record = real_record
+
+    check(client.calls == 3, f"all 3 chunks are attempted, not just the 2 before the failure ({client.calls})")
+    check(written == 250, f"the 2 successful chunks' 250 rows are written, not discarded ({written})")
+    check(len(recorded) == 1, f"exactly one alert recorded for the failed chunk ({recorded})")
+    if recorded:
+        args = recorded[0][0]
+        check(args[0] == "digest", f"alert area is 'digest' ({args[0]!r})")
+        check("1 chunk(s)" in args[1] and "200 row(s)" in args[1],
+              f"alert names exactly the failed chunk's own size ({args[1]!r})")
+
+
 def test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_closing():
     """Finding 132 (2026-11-05): watch_deadlines.find_documents_lapsing_before_closing()
     was built, tested (test_watch_deadlines_urgency.py) and even wired into
@@ -490,5 +541,6 @@ if __name__ == "__main__":
     test_submission_due_signals_survives_a_non_string_closing_date()
     test_submission_due_signals_uses_sast_calendar_day_not_a_naive_utc_slice()
     test_orphaned_field_provenance_owner_not_silently_dropped()
+    test_save_readiness_seen_db_chunk_failure_is_isolated_not_fatal()
     test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_closing()
     main()
