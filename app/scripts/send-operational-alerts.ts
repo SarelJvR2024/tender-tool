@@ -208,9 +208,28 @@ export async function runPrintCutoff(supabase: SupabaseService, appUrl: string, 
     }
     const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
     for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "print_sign_cutoff", `${opts.testRecipient ? "test-" : ""}print-cutoff-${tender.id}-${pack.company_id}-${to}`, to, pack.company_id, tender.id, subject, result);
+      // Finding 630 (standing QA/robustness review, notify rotation): the
+      // claim above (record_operational_alert_sent) is a ONE-TIME-EVER
+      // token per (tender, company, "48h") - SHARED across every one of
+      // this company's own recipients, not claimed per recipient, the
+      // identical shape Finding 623 already fixed on 4 sibling TS sender
+      // scripts (send-returnables-digest.ts/send-deadline-reminders.ts/
+      // send-compliance-digest.ts/send-discovered-tenders.ts). Before this
+      // fix, one recipient's own sendTransactionalEmail()/logSend() call
+      // throwing (a genuine supabase-js/Resend network-rejection, the same
+      // established fact every sibling isolation fix in this file's area
+      // already relies on) aborted this whole sendTo loop - every OTHER
+      // recipient after the failing one never even got
+      // sendTransactionalEmail() called, not a missing audit-log row, a
+      // real missed print/transit-cutoff email, permanently (the claim is
+      // already spent, nothing will ever retry it for this tender/company).
+      try {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "print_sign_cutoff", `${opts.testRecipient ? "test-" : ""}print-cutoff-${tender.id}-${pack.company_id}-${to}`, to, pack.company_id, tender.id, subject, result);
+      } catch (e) {
+        console.error(`print-cutoff send/log failed for recipient ${to} (tender ${tender.id}, company ${pack.company_id}) - the claim is already spent, other recipients still attempted`, e);
+      }
     }
   }
   return { sent, candidates: candidates.length };
@@ -298,9 +317,15 @@ export async function runBriefingReminders(supabase: SupabaseService, appUrl: st
     }
     const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
     for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "briefing_reminder", `${opts.testRecipient ? "test-" : ""}briefing-${tender.id}-${companyId}-${threshold}-${to}`, to, companyId, tender.id, subject, result);
+      // Finding 630: per-recipient isolation, same reason/shape as
+      // runPrintCutoff() above - see that function's own comment.
+      try {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "briefing_reminder", `${opts.testRecipient ? "test-" : ""}briefing-${tender.id}-${companyId}-${threshold}-${to}`, to, companyId, tender.id, subject, result);
+      } catch (e) {
+        console.error(`briefing-reminder send/log failed for recipient ${to} (tender ${tender.id}, company ${companyId}) - the claim is already spent, other recipients still attempted`, e);
+      }
     }
   }
   return { sent, candidates: candidates.length };
@@ -380,9 +405,15 @@ export async function runClarificationWindow(supabase: SupabaseService, appUrl: 
     }
     const sendTo = opts.testRecipient ? [opts.testRecipient] : recipients;
     for (const to of sendTo) {
-      const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
-      if (result.status === "sent") sent++;
-      await logSend(supabase, "clarification_window", `${opts.testRecipient ? "test-" : ""}clarification-${tender.id}-${task.company_id}-${threshold}-${to}`, to, task.company_id, tender.id, subject, result);
+      // Finding 630: per-recipient isolation, same reason/shape as
+      // runPrintCutoff() above - see that function's own comment.
+      try {
+        const result = await sendTransactionalEmail({ to, subject, html, text, category: "bids" });
+        if (result.status === "sent") sent++;
+        await logSend(supabase, "clarification_window", `${opts.testRecipient ? "test-" : ""}clarification-${tender.id}-${task.company_id}-${threshold}-${to}`, to, task.company_id, tender.id, subject, result);
+      } catch (e) {
+        console.error(`clarification-window send/log failed for recipient ${to} (tender ${tender.id}, company ${task.company_id}) - the claim is already spent, other recipients still attempted`, e);
+      }
     }
   }
   return { sent, candidates: candidates.length };
