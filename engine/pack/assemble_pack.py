@@ -220,6 +220,52 @@ def positions_on_setup(xlsm):
     return {p + 1: str(wb.cached("SETUP", f"{n2col(2 + p)}6") or "").strip() for p in range(20)}
 
 
+def _make_envelope_covers_step(profile, logo_path, forms_out, contract_no, nra_ref, description,
+                               closing, time_txt, delivery):
+    """Isolates the three envelope-cover docx calls (outer, technical,
+    financial - make_envelope_covers.make_outer()/make_inner()) so a real,
+    unexpected failure degrades to a warning rather than losing the WHOLE
+    SANRAL pack - build_submission_pack() had no try/except around this step
+    at all, unlike step 4's own financial-print step above it in the same
+    function ("a print failure must not lose the technical pack"). Flagged
+    but never actually closed by Finding 125 (2026-11-04, still on main's own
+    System-Status.md): "assemble_pack.py's own envelope-covers step has no
+    try/except around it, unlike the file's own financial/C2.4 print step
+    just above it, which already degrades gracefully on failure" - that pass
+    (and the two later ones it names siblings of: a corrupted-template and an
+    all-control-character description) each only fixed the SPECIFIC text-
+    sanitization root cause they found that cycle inside
+    make_envelope_covers.py itself, never the structural gap this comment
+    also named. Any OTHER real failure - a disk-I/O error on docx.Document.
+    save(), a future python-docx edge case not yet discovered, a transient
+    filesystem problem on the bridge worker - still reaches all the way out
+    of build_submission_pack(), uncaught, discarding every section already
+    built (the filled Technical workbook, Form B reports, Financial
+    workbook, A-Forms bundle, authority letter) for the sake of three
+    cosmetic cover sheets. Same isolation shape Finding 574's own
+    _run_forms_pipeline_step() and Finding 562's own _produce_authority_
+    letter() already established for their own, adjacent steps in this same
+    function. Returns (covers_dict, None) on success, (None, a warning
+    string) on a real failure - the caller already has a `cover_reason`
+    code path for "no covers, with a reason" (today used only for missing
+    tender data), reused here unchanged."""
+    args = (profile, logo_path, forms_out, f"SANRAL {contract_no}", nra_ref, description, closing, time_txt)
+    try:
+        return {
+            "outer": make_envelope_covers.make_outer(*args, delivery_address=delivery),
+            "technical": make_envelope_covers.make_inner(*args, 1, "TECHNICAL SUBMISSION",
+                                                         "CONTAINS NO PRICING INFORMATION", delivery_address=delivery),
+            "financial": make_envelope_covers.make_inner(
+                *args, 2, "FINANCIAL SUBMISSION",
+                "CONTAINS PRICING - TO BE OPENED ONLY AFTER TECHNICAL EVALUATION IS COMPLETE",
+                delivery_address=delivery),
+        }, None
+    except Exception as e:
+        return None, (f"Envelope covers: could not be produced ({type(e).__name__}: {e}) - print the outer "
+                      "envelope and both inner envelope cover sheets by hand before sealing; the rest of "
+                      "the pack is unaffected.")
+
+
 def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tender, work_dir,
                           financial_tpl=None, financial_hours_capture=None, logo_path=None,
                           vault_docs=None, cv_docs=None, fingerprint_store=None, subcontracting_plan=None):
@@ -426,7 +472,6 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
         cover_reason = f"tender record has no {', '.join(missing)} - never invented"
     else:
         time_txt = closing_time or "the time stated in the Tender Data"
-        args = (profile, logo_path, forms_out, f"SANRAL {contract_no}", nra_ref, description, closing, time_txt)
         # The tender box address is the tender's own (its Tender Notice), never
         # a fixed SANRAL address - R.396's is the Southern Region office in
         # Gqeberha, not head office in Pretoria (Form-Field-Audit 2026-10-18).
@@ -435,15 +480,10 @@ def build_submission_pack(*, profile, pack_yaml, technical_tpl, forms_dir, tende
             warnings.append("Envelope covers: no delivery address on file for this tender - the covers are addressed "
                             "to SANRAL without a street/box address. Write the tender-box address from this tender's "
                             "Tender Notice (Book 1) on each envelope.")
-        covers = {
-            "outer": make_envelope_covers.make_outer(*args, delivery_address=delivery),
-            "technical": make_envelope_covers.make_inner(*args, 1, "TECHNICAL SUBMISSION",
-                                                         "CONTAINS NO PRICING INFORMATION", delivery_address=delivery),
-            "financial": make_envelope_covers.make_inner(
-                *args, 2, "FINANCIAL SUBMISSION",
-                "CONTAINS PRICING - TO BE OPENED ONLY AFTER TECHNICAL EVALUATION IS COMPLETE",
-                delivery_address=delivery),
-        }
+        covers, covers_error = _make_envelope_covers_step(profile, logo_path, forms_out, contract_no, nra_ref,
+                                                           description, closing, time_txt, delivery)
+        if covers_error:
+            cover_reason = covers_error
 
     def docx_pdf(path):
         if not path or not os.path.exists(path):
