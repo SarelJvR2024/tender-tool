@@ -447,52 +447,96 @@ def document_expiry_signals(url, key, seen, today, lead_days):
     catalog (0050) and property documents, plus a document that is fine today
     but will have lapsed by the closing date of a tender being prepared.
     Extracted from main() (QA pass, 2026-11-05, Finding 132) so this can be
-    exercised directly in a test without running the whole live-mode CLI."""
-    return (watch_deadlines.find_due_documents(url, key, seen, today, lead_days)
-            + watch_deadlines.find_due_person_credentials(url, key, seen, today, lead_days)
-            # 0050: catalog registrations (company -> "document", person/director ->
-            # "person_credential") and property documents, same routing
-            + watch_deadlines.registration_reminders.find_due_registrations(url, key, seen, today, lead_days)
-            + watch_deadlines.registration_reminders.find_due_property_documents(url, key, seen, today, lead_days)
-            # Finding 132 (QA pass, 2026-11-05): watch_deadlines.py's own
-            # find_documents_lapsing_before_closing() - a document that is fine
-            # today but will have lapsed by the closing date of a tender the
-            # company is preparing - was built, tested (test_watch_deadlines_
-            # urgency.py) and even wired into watch_deadlines.py's own --out
-            # report, but never into THIS script's live mode, which is what
-            # actually reaches a real company's inbox via send_digest_emails.py.
-            # Confirmed by grep before this fix: zero references anywhere in
-            # engine/notify/. A company could have a document inside the normal
-            # 60-day "fine for now" window that will genuinely have expired by a
-            # tender's own closing date, and the one automated channel meant to
-            # warn them of exactly that never did.
-            + watch_deadlines.find_documents_lapsing_before_closing(url, key, seen, today, lead_days)
-            # Finding 132's own flagged-not-fixed gap, closed (QA pass, 2026-11-06):
-            # the identical "fine today, not fine by closing day" check, scoped to a
-            # key person's own professional registration and the SPECIFIC tender
-            # they are confirmed onto (tender_pack_assignments.confirmed_person_id) -
-            # never existed anywhere before, so a key person's ECSA/SACPCMP/SACNASP/
-            # SAGC registration lapsing before their own tender's closing date was
-            # only ever caught reactively, when someone happened to open that
-            # tender's compliance report page.
-            + watch_deadlines.find_person_credentials_lapsing_before_closing(url, key, seen, today, lead_days)
-            # QA pass, 2026-11-07: the identical "lapses before closing" check,
-            # extended to the registrations catalog (0050) for its company-held
-            # rows (PSIRA, SETA accreditation, a waste permit, ...) - wired into
-            # this live channel in the SAME pass that built it, unlike Finding
-            # 132's own documents_before_closing, which went 2 days without
-            # this wiring the first time around.
-            + watch_deadlines.registration_reminders.find_held_registrations_lapsing_before_closing(
-                url, key, seen, today, lead_days)
-            # QA pass, 2026-11-08: the identical "lapses before closing" check,
-            # extended to property_documents (0050) - no prior coverage
-            # anywhere at all (not this live channel, not watch_deadlines.py's
-            # own --out report, not even the reactive app/lib/tenderCompliance.ts,
-            # confirmed by grep) - wired into this live channel in the same
-            # pass that built it, same discipline as the registrations-catalog
-            # fix the pass before this one.
-            + watch_deadlines.registration_reminders.find_property_documents_lapsing_before_closing(
-                url, key, seen, today, lead_days))
+    exercised directly in a test without running the whole live-mode CLI.
+
+    Finding 645 (standing QA/robustness review, compliance/reminders rotation,
+    42nd lap): the 8 Supabase-reading find_* calls below used to be chained
+    with a bare `+`, each one's result discarded the instant ANY of them
+    raised - not just the failing one. PR #559 (Finding 611) wrapped the
+    single call site in main() in a try/except so a failure here no longer
+    crashes the whole daily-digest run, but that fix catches at the OUTSIDE
+    of this function: it still throws away every one of the 7 OTHER calls'
+    results the moment any one of the 8 raises, including ones that had
+    already succeeded and run first (find_due_documents always runs before
+    find_held_registrations_lapsing_before_closing, for example - a transient
+    failure on the LAST of the 8 still loses the FIRST 7's real, successful
+    signals). Confirmed real: a fake company with a document inside the
+    normal reminder window (found by find_due_documents) lost that signal
+    entirely when a later, unrelated call in the chain raised - the whole
+    function returned nothing, not just the one broken source's nothing.
+    Isolated the same way watch_deadlines.py's own main() isolates its
+    8 equivalent calls (Finding 639) and the way this function's own sibling
+    calls in main() (tender_updates/reassessed, just below this one) are
+    isolated: one failure records a system alert and contributes an empty
+    list for THAT source only, so every other source's real signals still
+    reach the digest."""
+    sources = [
+        ("company documents", watch_deadlines.find_due_documents,
+         (url, key, seen, today, lead_days)),
+        ("person credentials", watch_deadlines.find_due_person_credentials,
+         (url, key, seen, today, lead_days)),
+        # 0050: catalog registrations (company -> "document", person/director ->
+        # "person_credential") and property documents, same routing
+        ("catalog registrations", watch_deadlines.registration_reminders.find_due_registrations,
+         (url, key, seen, today, lead_days)),
+        ("property documents", watch_deadlines.registration_reminders.find_due_property_documents,
+         (url, key, seen, today, lead_days)),
+        # Finding 132 (QA pass, 2026-11-05): watch_deadlines.py's own
+        # find_documents_lapsing_before_closing() - a document that is fine
+        # today but will have lapsed by the closing date of a tender the
+        # company is preparing - was built, tested (test_watch_deadlines_
+        # urgency.py) and even wired into watch_deadlines.py's own --out
+        # report, but never into THIS script's live mode, which is what
+        # actually reaches a real company's inbox via send_digest_emails.py.
+        # Confirmed by grep before this fix: zero references anywhere in
+        # engine/notify/. A company could have a document inside the normal
+        # 60-day "fine for now" window that will genuinely have expired by a
+        # tender's own closing date, and the one automated channel meant to
+        # warn them of exactly that never did.
+        ("documents lapsing before closing", watch_deadlines.find_documents_lapsing_before_closing,
+         (url, key, seen, today, lead_days)),
+        # Finding 132's own flagged-not-fixed gap, closed (QA pass, 2026-11-06):
+        # the identical "fine today, not fine by closing day" check, scoped to a
+        # key person's own professional registration and the SPECIFIC tender
+        # they are confirmed onto (tender_pack_assignments.confirmed_person_id) -
+        # never existed anywhere before, so a key person's ECSA/SACPCMP/SACNASP/
+        # SAGC registration lapsing before their own tender's closing date was
+        # only ever caught reactively, when someone happened to open that
+        # tender's compliance report page.
+        ("person credentials lapsing before closing", watch_deadlines.find_person_credentials_lapsing_before_closing,
+         (url, key, seen, today, lead_days)),
+        # QA pass, 2026-11-07: the identical "lapses before closing" check,
+        # extended to the registrations catalog (0050) for its company-held
+        # rows (PSIRA, SETA accreditation, a waste permit, ...) - wired into
+        # this live channel in the SAME pass that built it, unlike Finding
+        # 132's own documents_before_closing, which went 2 days without
+        # this wiring the first time around.
+        ("held registrations lapsing before closing",
+         watch_deadlines.registration_reminders.find_held_registrations_lapsing_before_closing,
+         (url, key, seen, today, lead_days)),
+        # QA pass, 2026-11-08: the identical "lapses before closing" check,
+        # extended to property_documents (0050) - no prior coverage
+        # anywhere at all (not this live channel, not watch_deadlines.py's
+        # own --out report, not even the reactive app/lib/tenderCompliance.ts,
+        # confirmed by grep) - wired into this live channel in the same
+        # pass that built it, same discipline as the registrations-catalog
+        # fix the pass before this one.
+        ("property documents lapsing before closing",
+         watch_deadlines.registration_reminders.find_property_documents_lapsing_before_closing,
+         (url, key, seen, today, lead_days)),
+    ]
+    items = []
+    for label, fn, call_args in sources:
+        try:
+            items += fn(*call_args)
+        except Exception as e:
+            print(f"  WARNING: document-expiry source {label!r} could not be read "
+                  f"({type(e).__name__}: {e}) - that source is skipped, the digest's "
+                  "other document-expiry signals still go out.")
+            system_alerts.record(
+                "digest", f"The daily digest could not read document-expiry source "
+                f"{label!r}: {type(e).__name__}: {e}", "error", exc=e)
+    return items
 
 
 def find_readiness_changes(url, key, seen, today, owners=None):
