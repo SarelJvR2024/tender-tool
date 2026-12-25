@@ -430,6 +430,73 @@ def test_process_job_skips_the_field_provenance_upsert_when_the_file_is_absent()
     check("no field_provenance upsert was attempted", client.upserted == [], client.upserted)
 
 
+def test_process_job_does_not_clobber_a_fresher_retrys_field_provenance_once_this_job_is_stale():
+    print("process_job(): the field_provenance upsert (on_conflict=tender_pack_id,field_key) is keyed by the "
+          "SHARED tender pack, not this job's own id - unlike every other write in this function (storage paths, "
+          "the final 'ready'/'failed' PATCH), which are all scoped to job['id'] alone. A worker that is slow but "
+          "still alive past STALE_AFTER_MINUTES can have its OWN job row moved off 'generating' by a concurrent "
+          "fail_stale_jobs() sweep while a brand-new retry for the SAME tender pack (a fresh pack_generation_jobs "
+          "row, since the unique index only blocks 'requested'/'generating') claims, builds and finishes first, "
+          "writing its own correct field_provenance rows for pack-xyz. Before this fix, the original slow worker "
+          "then reached this same upsert with none of that awareness and unconditionally overwrote those fresher, "
+          "already-correct rows with its own stale values - the exact 'upsert can silently clobber a fresher "
+          "attempt' angle Finding 634's own write-up (process_upload()/onboarding_document_results) flagged as "
+          "not yet checked for this file's structurally different, Storage-adjacent result-artifact write. "
+          "Finding 641.")
+    work_root = tempfile.mkdtemp(prefix="test_pack_field_provenance_stale_work_root_")
+    job = {"id": "job-1", "status": "requested", "engine": "sanral",
+           "company_id": "co-a", "tender_id": "t-a", "tender_pack_id": "pack-xyz"}
+    client = FakeClient([dict(job)])
+
+    def fake_gather(client, job, work):
+        return {}
+
+    def fake_build_submission_pack(work_dir, **kwargs):
+        os.makedirs(work_dir, exist_ok=True)
+        pdf_path = os.path.join(work_dir, "submission_pack.pdf")
+        fin_path = os.path.join(work_dir, "financial.pdf")
+        prov_path = os.path.join(work_dir, "field_provenance.json")
+        open(pdf_path, "wb").close()
+        open(fin_path, "wb").close()
+        import json as _json
+        _json.dump([{"field_key": "a_forms.A8.litigation", "status": "confirmed",
+                      "value": "stale value from the slow, superseded worker",
+                      "reason": None, "source": "fill_a_forms.py"}], open(prov_path, "w"))
+        # Models the real concurrent interleaving: while THIS worker was
+        # still (slowly) building, a concurrent fail_stale_jobs() sweep
+        # already moved this exact job row off 'generating' - in practice
+        # because a newer retry for the same tender pack already claimed and
+        # finished its own, different job id and wrote its own correct
+        # field_provenance rows for the same pack-xyz.
+        client.rows[0]["status"] = "failed"
+        return pdf_path, {
+            "page_count": 42, "sections": ["s1"], "omitted": [],
+            "financial": {"page_count": 5},
+            "outputs": {"pdf": pdf_path, "financial_pdf": fin_path, "field_provenance": prov_path},
+        }
+
+    alerts = []
+    real_gather, real_build, real_verify, real_send, real_record = (
+        ppj.gather, ppj.build_submission_pack, ppj.verify_pack, ppj.send_pack_ready_email, ppj.system_alerts.record)
+    ppj.gather = fake_gather
+    ppj.build_submission_pack = fake_build_submission_pack
+    ppj.verify_pack = lambda pdf, manifest: []
+    ppj.send_pack_ready_email = lambda client, job, page_count, app_url: None
+    ppj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        ppj.process_job(client, job, work_root, keep=True)
+    finally:
+        ppj.gather, ppj.build_submission_pack, ppj.verify_pack, ppj.send_pack_ready_email = (
+            real_gather, real_build, real_verify, real_send)
+        ppj.system_alerts.record = real_record
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    check("no field_provenance upsert was made once this job's own row had moved off 'generating'",
+          client.upserted == [], client.upserted)
+    check("a warning alert was recorded instead of silently skipping (or silently clobbering)",
+          any("field_provenance" in a[1] for a, kw in alerts), alerts)
+
+
 class UploadFailsOnSecondFile(FakeClient):
     """Records every upload() call in order; raises on the one whose remote
     path ends with 'financial.pdf' (the second file process_job()'s own
@@ -824,6 +891,7 @@ def main():
     test_process_job_sends_the_pack_ready_email_on_success()
     test_process_job_writes_field_provenance_to_the_db_on_success()
     test_process_job_skips_the_field_provenance_upsert_when_the_file_is_absent()
+    test_process_job_does_not_clobber_a_fresher_retrys_field_provenance_once_this_job_is_stale()
     test_process_job_cleans_up_storage_when_a_later_upload_fails()
     test_suggested_person_label_flags_a_real_override_even_when_unresolved()
     test_could_not_mark_a_failed_pack_job_as_failed_alert_carries_company_id()
