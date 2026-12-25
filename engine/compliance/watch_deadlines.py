@@ -671,48 +671,107 @@ def main():
     client = company_profiles.RestClient(url, key)
     try:
         seen, loaded = load_seen_db(client)
-        documents_due = find_due_documents(url, key, seen, today, args.doc_lead_days)
-        credentials_due = find_due_person_credentials(url, key, seen, today, args.doc_lead_days)
-        registrations_due = (registration_reminders.find_due_registrations(url, key, seen, today, args.doc_lead_days)
-                             + registration_reminders.find_due_property_documents(url, key, seen, today, args.doc_lead_days))
-        tasks_due = find_due_tasks(url, key, seen, today, args.task_lead_days)
-        before_closing = find_documents_lapsing_before_closing(url, key, seen, today, args.doc_lead_days)
-        # Finding 132's person-credential half (QA pass, 2026-11-06, commit 0a17f78):
-        # find_person_credentials_lapsing_before_closing() was built, tested
-        # (test_watch_deadlines_urgency.py) and wired into daily_digest.py's live
-        # mode - the channel that actually emails a real company - but never into
-        # THIS script's own --out report, even though its company-wide sibling
-        # (find_documents_lapsing_before_closing, just above) always has been.
-        # Confirmed safe to add here: it reads its own seen-store keys
-        # ("person_before_closing::...") and this script uses a different
-        # consumer ('watch_deadlines') from daily_digest.py's ('daily_digest'),
-        # so the two can never collide or double-report against one seen store.
-        person_before_closing = find_person_credentials_lapsing_before_closing(url, key, seen, today, args.doc_lead_days)
-        # The identical "lapses before closing" gap, extended to the
-        # registrations catalog (0050) for its company-held rows (QA pass,
-        # 2026-11-07) - see find_held_registrations_lapsing_before_closing()'s
-        # own docstring for why person/principal-held rows are deliberately
-        # not yet covered. Wired into both the --out report (here) and
-        # daily_digest.py's live mode at the same time, unlike Finding 132's
-        # own documents_before_closing, which went 2 days without the
-        # live-digest wiring the first time around.
-        registrations_before_closing = registration_reminders.find_held_registrations_lapsing_before_closing(
-            url, key, seen, today, args.doc_lead_days)
-        # The identical "lapses before closing" gap, extended to
-        # property_documents (0050) - QA pass, 2026-11-08. No prior coverage
-        # anywhere (not here, not daily_digest.py's live mode, not even the
-        # reactive app/lib/tenderCompliance.ts) - see
-        # find_property_documents_lapsing_before_closing()'s own docstring.
-        # Wired into both the --out report (here) and daily_digest.py's live
-        # mode at the same time, same discipline as the registrations catalog
-        # fix the pass before this one.
-        property_docs_before_closing = registration_reminders.find_property_documents_lapsing_before_closing(
-            url, key, seen, today, args.doc_lead_days)
-        written = save_seen_db(client, seen, loaded)
     except Exception as e:
+        # The seen store itself (not any one signal below) - the module
+        # docstring's own stated reason this one still fails the whole run
+        # loudly: without it we can't tell new from already-reported, so
+        # falling back to "nothing seen" would re-report everything instead
+        # of nothing.
         system_alerts.record("deadlines", f"The deadline-reminder watch failed: {type(e).__name__}: {e}",
                              "critical", exc=e)
         print(f"ERROR: deadline watch failed: {type(e).__name__}: {e}")
+        sys.exit(1)
+
+    # Finding (standing QA/robustness review, compliance/reminders rotation,
+    # 42nd lap): the 8 independent signal-finding calls below (documents,
+    # person credentials, catalog registrations, property documents, tender
+    # tasks, and the 3 "lapses before closing" checks) used to share ONE
+    # try/except with load_seen_db/save_seen_db - the exact same "one bad
+    # call kills every OTHER call's already-good result" shape this
+    # script's own sibling, daily_digest.py, was fixed for twice before
+    # (Finding 584: tender_tasks/readiness_changes; Finding 611:
+    # document_expiry_signals()'s own 8-call chain) - just never ported over
+    # to THIS script's own main(), confirmed by grep (no isolation of any
+    # kind existed here before this). Reproduced directly: a single
+    # transient failure reading tender_tasks (a network blip, a PostgREST
+    # timeout - the same real-world trigger every sibling fix here already
+    # cites) raised straight out of this function, uncaught, before
+    # save_seen_db() or the --out write ever ran - losing company co1's
+    # ALREADY-COMPUTED document-expiry reminder too, and leaving no report
+    # at all for ANY company that day, not just the one signal that failed.
+    # Each call below is now isolated the same way main()'s own per-roster
+    # equivalent in daily_digest.py already is: a WARNING + a system_alerts
+    # "error" (not "critical" - the run itself didn't fail, only one
+    # section of it did) + an empty list, so every OTHER signal still
+    # reaches the report and save_seen_db() still runs.
+    def _safe(label, fn):
+        try:
+            return fn()
+        except Exception as e:
+            print(f"  WARNING: {label} could not be read ({type(e).__name__}: {e}) - "
+                  "this section is empty in today's report, the rest of the run continues.")
+            system_alerts.record("deadlines", f"The deadline watch could not read {label}: "
+                                 f"{type(e).__name__}: {e}", "error", exc=e)
+            return []
+
+    documents_due = _safe("document expiries", lambda: find_due_documents(url, key, seen, today, args.doc_lead_days))
+    credentials_due = _safe("person-credential expiries",
+                            lambda: find_due_person_credentials(url, key, seen, today, args.doc_lead_days))
+    registrations_due = (_safe("catalog registrations",
+                               lambda: registration_reminders.find_due_registrations(url, key, seen, today, args.doc_lead_days))
+                         + _safe("property documents",
+                                lambda: registration_reminders.find_due_property_documents(url, key, seen, today, args.doc_lead_days)))
+    tasks_due = _safe("tender tasks", lambda: find_due_tasks(url, key, seen, today, args.task_lead_days))
+    before_closing = _safe("documents lapsing before a tender's closing date",
+                           lambda: find_documents_lapsing_before_closing(url, key, seen, today, args.doc_lead_days))
+    # Finding 132's person-credential half (QA pass, 2026-11-06, commit 0a17f78):
+    # find_person_credentials_lapsing_before_closing() was built, tested
+    # (test_watch_deadlines_urgency.py) and wired into daily_digest.py's live
+    # mode - the channel that actually emails a real company - but never into
+    # THIS script's own --out report, even though its company-wide sibling
+    # (find_documents_lapsing_before_closing, just above) always has been.
+    # Confirmed safe to add here: it reads its own seen-store keys
+    # ("person_before_closing::...") and this script uses a different
+    # consumer ('watch_deadlines') from daily_digest.py's ('daily_digest'),
+    # so the two can never collide or double-report against one seen store.
+    person_before_closing = _safe("person-credential expiries lapsing before a tender's closing date",
+                                  lambda: find_person_credentials_lapsing_before_closing(url, key, seen, today, args.doc_lead_days))
+    # The identical "lapses before closing" gap, extended to the
+    # registrations catalog (0050) for its company-held rows (QA pass,
+    # 2026-11-07) - see find_held_registrations_lapsing_before_closing()'s
+    # own docstring for why person/principal-held rows are deliberately
+    # not yet covered. Wired into both the --out report (here) and
+    # daily_digest.py's live mode at the same time, unlike Finding 132's
+    # own documents_before_closing, which went 2 days without the
+    # live-digest wiring the first time around.
+    registrations_before_closing = _safe(
+        "catalog registrations lapsing before a tender's closing date",
+        lambda: registration_reminders.find_held_registrations_lapsing_before_closing(
+            url, key, seen, today, args.doc_lead_days))
+    # The identical "lapses before closing" gap, extended to
+    # property_documents (0050) - QA pass, 2026-11-08. No prior coverage
+    # anywhere (not here, not daily_digest.py's live mode, not even the
+    # reactive app/lib/tenderCompliance.ts) - see
+    # find_property_documents_lapsing_before_closing()'s own docstring.
+    # Wired into both the --out report (here) and daily_digest.py's live
+    # mode at the same time, same discipline as the registrations catalog
+    # fix the pass before this one.
+    property_docs_before_closing = _safe(
+        "property documents lapsing before a tender's closing date",
+        lambda: registration_reminders.find_property_documents_lapsing_before_closing(
+            url, key, seen, today, args.doc_lead_days))
+
+    try:
+        written = save_seen_db(client, seen, loaded)
+    except Exception as e:
+        # Same "fails loudly" reasoning as load_seen_db() above - a write
+        # failure here means this run's newly-reported items would be
+        # re-reported again tomorrow as if new, which is the safe direction
+        # (a harmless duplicate, not a silently lost reminder), but Sarel
+        # must still hear about it rather than see a quietly short write.
+        system_alerts.record("deadlines", f"The deadline-reminder watch could not save the seen store: "
+                             f"{type(e).__name__}: {e}", "critical", exc=e)
+        print(f"ERROR: deadline watch could not save the seen store: {type(e).__name__}: {e}")
         sys.exit(1)
     print(f"Seen store: {SEEN_TABLE} (database) - {len(loaded) - written} reported before, {written} new\n")
 
