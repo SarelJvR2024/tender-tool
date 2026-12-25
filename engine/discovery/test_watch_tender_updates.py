@@ -273,11 +273,119 @@ def test_transient_day_fetch_failure_does_not_poison_other_pursued_tenders():
                           f"(calls={calls['n']})")
 
 
+def test_one_companys_notification_failure_does_not_lose_another_companys_already_written_one():
+    """Finding 638, standing review: `notify()` loops over EVERY company
+    actively pursuing a tender (`packs`) with no per-company isolation at
+    all. Two companies, c1 and c2, both pursue the same SANRAL tender t1.
+    A real addendum (`Addendum.pdf`) is added after the baseline run. In the
+    run that discovers it, `client.upsert("tender_update_notifications", ...)`
+    succeeds for c1 (the first company in `packs`) and then raises for c2
+    (the second) - a real, transient write failure, the same shape every
+    other per-item isolation fix in this codebase reproduces with.
+
+    Before the fix: c2's exception propagates straight out of `notify()`,
+    out of `_watch_one()`, and is caught by `run()`'s own per-TENDER
+    try/except - which means c1's row, even though it was already written
+    to `tender_update_notifications` moments earlier in the SAME call,
+    never makes it into this run's report (the exception happened before
+    `_watch_one()` could return anything). On the NEXT run, c1's document is
+    now already in `tender_update_notifications` (its own successful write
+    persisted), so `notify()`'s own `already` set silently excludes it from
+    `fresh` forever - c1 never sees this alert, in any run, and is never in
+    any `failed` list to say why. c2, whose write genuinely failed, gets its
+    alert normally on the next healthy run - so the company that experienced
+    NO failure of its own is the one that silently loses its alert forever,
+    which is the opposite of what 'notified' should mean.
+
+    After the fix: c2's failure is recorded (system_alerts) and skipped,
+    without touching c1's own already-successful notification or losing its
+    report entry for runs after c1's write genuinely succeeds while every
+    other company is still processed normally.
+
+    Run: python3 test_watch_tender_updates.py
+    """
+    client = make_client()
+    client.tables["tenders"][0] = {"id": "t1", "source": "sanral", "slug": "r-test-1", "status": None,
+                                   "closing_date": "2099-01-01T11:00:00+02:00", "contract_no": "T1",
+                                   "description": "Test SANRAL tender", "document_urls": []}
+    client.tables["tender_packs"].append({"company_id": "c2", "tender_id": "t1", "pipeline_stage": "bidding"})
+    client.tables["companies"].append({"id": "c2", "legal_name": "Second Co"})
+
+    today = datetime.date(2026, 11, 7)
+
+    def fetch_sanral_baseline(slug):
+        return {"url": "http://sanral/t1", "attached_files": ["Original.pdf"], "closing_date": "2099/01/01 11:00"}
+
+    def fetch_sanral_with_addendum(slug):
+        return {"url": "http://sanral/t1", "attached_files": ["Original.pdf", "Addendum.pdf"],
+               "closing_date": "2099/01/01 11:00"}
+
+    def run_once(fetch_sanral):
+        work_dir = tempfile.mkdtemp(prefix="watch-test-")
+        try:
+            return watch.run(client, today=today, fetch_ocds_day=lambda d: [], fetch_sanral=fetch_sanral,
+                             fetch_doc=None, work_dir=work_dir, log=lambda *a, **k: None)
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # Run 1: establishes the baseline file - nothing to report yet.
+    run_once(fetch_sanral_baseline)
+
+    # Run 2: Addendum.pdf is new. c1's own upsert succeeds; c2's raises.
+    orig_upsert = client.upsert
+    calls = {"n": 0}
+
+    def flaky_upsert(table, rows, on_conflict):
+        if table == "tender_update_notifications":
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("transient write failure (simulated)")
+        return orig_upsert(table, rows, on_conflict)
+
+    client.upsert = flaky_upsert
+    alerts = []
+    system_alerts.set_sink(lambda payload: alerts.append(payload))
+    try:
+        report2 = run_once(fetch_sanral_with_addendum)
+    finally:
+        system_alerts.set_sink(None)
+        client.upsert = orig_upsert
+
+    c1_rows_after_run2 = [n for n in client.tables["tender_update_notifications"] if n["company_id"] == "c1"]
+    check(len(c1_rows_after_run2) == 1,
+          f"c1's own notification write genuinely succeeded and is persisted after run 2 ({c1_rows_after_run2})")
+    notify_alerts = [a for a in alerts if a["p_source"] == "tender_updates" and a["p_context"].get("company_id") == "c2"]
+    check(len(notify_alerts) == 1,
+          f"c2's own write failure is recorded as a system alert naming c2, not silently swallowed ({alerts})")
+    reported_companies_run2 = {e["company_id"] for e in report2}
+    check("c1" in reported_companies_run2,
+          f"c1 - whose own write succeeded in run 2 - is reported in THAT SAME run, instead of being silently "
+          f"dropped just because A DIFFERENT company (c2) failed in the SAME notify() call (companies reported in "
+          f"run 2: {reported_companies_run2}) - THIS IS THE FIX THIS TEST EXISTS FOR")
+    check("c2" not in reported_companies_run2,
+          f"c2 is correctly NOT reported in run 2 - its own write genuinely failed, so it has nothing yet "
+          f"(companies reported in run 2: {reported_companies_run2})")
+
+    # Run 3: the client is healthy again. c2 - whose write failed in run 2 -
+    # must now get its alert for the SAME update c1 already got in run 2.
+    # c1 must NOT be reported again (it was already reported, correctly, in
+    # run 2 - this run has nothing new to tell it).
+    report3 = run_once(fetch_sanral_with_addendum)
+    reported_companies_run3 = {e["company_id"] for e in report3}
+    check("c2" in reported_companies_run3,
+          f"c2 - whose own write genuinely failed in run 2 - still gets its alert once the write succeeds "
+          f"(companies reported in run 3: {reported_companies_run3})")
+    check("c1" not in reported_companies_run3,
+          f"c1 is correctly NOT reported again in run 3 - it was already reported in run 2 and nothing is new to "
+          f"it since (companies reported in run 3: {reported_companies_run3})")
+
+
 def main():
     print("watch_tender_updates.py - OCDS-vs-SANRAL failure-alerting symmetry")
     test_ocds_release_not_found_is_alerted()
     test_sanral_failure_still_alerted_unchanged()
     test_transient_day_fetch_failure_does_not_poison_other_pursued_tenders()
+    test_one_companys_notification_failure_does_not_lose_another_companys_already_written_one()
     print()
     if FAILS:
         print(f"{len(FAILS)} FAILED:")
