@@ -27,7 +27,23 @@ def specialism_note_from_pack(pack_path):
     suggestions_path = pack_path.replace("pack.yaml", "pack_suggestions.json")
     try:
         suggestions = json.load(open(suggestions_path))
-    except FileNotFoundError:
+    except (OSError, json.JSONDecodeError):
+        # Finding 642 (standing QA/robustness review, SANRAL pack rotation):
+        # pack_suggestions.json is a SEPARATE file from the confirmed
+        # pack.yaml, written earlier by pack_generator/suggest_pack.py via a
+        # bare open(..., "w") + json.dump() with no temp-file/atomic-rename -
+        # a worker crash, OOM-kill or disk-full mid-write leaves a truncated,
+        # invalid-JSON file on disk that persists in storage and is read
+        # again, unchanged, by a later pack-build job. json.JSONDecodeError
+        # is a ValueError, not a FileNotFoundError, so it used to escape this
+        # except clause entirely and crash the whole SANRAL pack build (via
+        # run_forms_pipeline.main() -> assemble_pack.py's step 5) over one
+        # optional, cosmetic "specialism judgment call" note - not just lose
+        # the note. A corrupted file now degrades exactly like a missing one
+        # already did, matching this codebase's own established convention
+        # for this exact "optional sidecar JSON" shape (e.g.
+        # discovery/watch_new_tenders.py's load_seen():
+        # `except (OSError, json.JSONDecodeError)`).
         return None
 
     confirmed_person = {kp["position"]: kp["person"] for kp in pack.get("key_persons", [])}
