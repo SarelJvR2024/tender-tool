@@ -508,24 +508,47 @@ def active_pursuits(client, today):
 
 def notify(client, tender, packs, docs):
     """One tender_update_notifications row per (company, update) not reported
-    to that company before. Returns {company_id: [doc rows]} newly reported."""
+    to that company before. Returns {company_id: [doc rows]} newly reported.
+
+    Each company in `packs` is isolated in its own try/except (Finding 638,
+    standing review): when more than one company actively pursues the SAME
+    tender, this used to be one loop with no per-company isolation at all -
+    one company's write (the `client.select`/`client.upsert` pair below)
+    raising left every OTHER company in `packs` unreported THIS run, even a
+    company processed earlier in the same call whose own upsert had already
+    succeeded and was already persisted. Because that earlier company's row
+    is already in `tender_update_notifications`, the NEXT run's own
+    `already` set excludes it from `fresh` again - so that company's alert
+    is not just delayed, it is silently and permanently lost: it is never in
+    any `failed` list (nothing raised on ITS behalf), never retried, and
+    never shown in any report. Isolating each company here means one
+    company's failure is recorded and skipped without touching any other
+    company's own already-written notification or its own report entry."""
     out = {}
     for p in packs:
-        # tie_breaker=None - tender_update_notifications's PK is
-        # (company_id, watched_document_id), not id - see pending_digest_
-        # updates()'s own comment below for why Finding 513's default
-        # would have 400'd this read too.
-        already = {n["watched_document_id"] for n in client.select("tender_update_notifications",
-                                                                   {"company_id": p["company_id"], "tender_id": tender["id"]},
-                                                                   tie_breaker=None)}
-        fresh = [d for d in docs if not d.get("baseline") and d["id"] not in already]
-        if not fresh:
-            continue
-        client.upsert("tender_update_notifications",
-                      [{"company_id": p["company_id"], "watched_document_id": d["id"], "tender_id": tender["id"],
-                        "pipeline_stage": p.get("pipeline_stage"), "alerted_at": _now()} for d in fresh],
-                      "company_id,watched_document_id")
-        out[p["company_id"]] = fresh
+        try:
+            # tie_breaker=None - tender_update_notifications's PK is
+            # (company_id, watched_document_id), not id - see
+            # pending_digest_updates()'s own comment below for why Finding
+            # 513's default would have 400'd this read too.
+            already = {n["watched_document_id"] for n in client.select("tender_update_notifications",
+                                                                       {"company_id": p["company_id"], "tender_id": tender["id"]},
+                                                                       tie_breaker=None)}
+            fresh = [d for d in docs if not d.get("baseline") and d["id"] not in already]
+            if not fresh:
+                continue
+            client.upsert("tender_update_notifications",
+                          [{"company_id": p["company_id"], "watched_document_id": d["id"], "tender_id": tender["id"],
+                            "pipeline_stage": p.get("pipeline_stage"), "alerted_at": _now()} for d in fresh],
+                          "company_id,watched_document_id")
+            out[p["company_id"]] = fresh
+        except Exception as e:  # one company's write failing must not lose every OTHER company pursuing this tender
+            system_alerts.record("tender_updates", f"Could not record tender-update notifications for one company "
+                                 f"pursuing tender {tender.get('contract_no') or tender['id']}: {type(e).__name__}: {e} "
+                                 "- skipped for that company this run, every other company pursuing the same tender "
+                                 "was still notified.", "error", exc=e,
+                                 context={"tender_id": tender.get("id"), "contract_no": tender.get("contract_no"),
+                                          "company_id": p.get("company_id")})
     return out
 
 
