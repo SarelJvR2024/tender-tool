@@ -183,14 +183,42 @@ def main(argv=None):
 
     for sample in samples:
         sdir = os.path.join(SAMPLES, sample)
-        m = req.extract_requirements([sdir], work_dir=os.path.join(work_root, sample, "src"), buyer=SAMPLE_BUYERS.get(sample))
-        problems = check_expected(sample, m)
+        # QA pass, standing review (non-SANRAL pack rotation): this manifest-
+        # extraction step used to sit outside any try/except, unlike the per-
+        # profile pack build a few lines below (already wrapped) and unlike
+        # this file's own SANRAL-side sibling, admin_harness.py's main()
+        # (wraps its own per-tender run_one() call the same way). One corrupt
+        # or newly-broken sample fixture raising here - requirements.py's own
+        # extract_requirements() still has real, reachable unguarded paths
+        # (e.g. read_document()'s txt branch, its own per-document read loop)
+        # - used to abort the WHOLE harness run straight out of this loop:
+        # every OTHER sample, including ones already known-good, was silently
+        # never run at all, no baseline stored, no summary line printed, and
+        # the harness exited via a raw traceback instead of its own
+        # "N clean, N flagged, N failed" report. Confirmed real by
+        # reproducing it directly: a fake extract_requirements() raising for
+        # one sample ('dsti_rfq15') lost a second, otherwise-healthy sample
+        # ('treasury_rt83') that passes cleanly on its own. Isolated the same
+        # way every other per-item step in this file already is: record it in
+        # `failed` and move on to the next sample.
+        try:
+            m = req.extract_requirements([sdir], work_dir=os.path.join(work_root, sample, "src"), buyer=SAMPLE_BUYERS.get(sample))
+            problems = check_expected(sample, m)
+        except Exception as e:
+            failed.append(f"{sample}: manifest extraction crashed: {type(e).__name__}: {e}")
+            print(f"{sample}: CRASH extracting requirements: {type(e).__name__}: {e}")
+            continue
         print(f"{sample}: suite={m['form_suite']} forms={[(f['code'], f['status']) for f in m['forms']]} "
               f"returnables={len(m['returnables'])} questions={len(m['questions'])}")
         if problems:
             failed.append(f"{sample}: " + "; ".join(problems))
             print("   EXPECTATION FAILED: " + "; ".join(problems))
-        local = bgp.local_docs_for(m, [sdir], os.path.join(work_root, sample, "src2")) if not args.no_pack else {}
+        try:
+            local = bgp.local_docs_for(m, [sdir], os.path.join(work_root, sample, "src2")) if not args.no_pack else {}
+        except Exception as e:
+            failed.append(f"{sample}: mapping local documents crashed: {type(e).__name__}: {e}")
+            print(f"{sample}: CRASH mapping local documents: {type(e).__name__}: {e}")
+            continue
         for prof_path in profiles:
             company_name = os.path.basename(prof_path)[:-5]
             run_key = f"{company_name}__{sample}"
