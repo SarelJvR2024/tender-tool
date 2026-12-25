@@ -473,6 +473,47 @@ def process_job(url, key, job, out_dir):
             storage_upload(url, key, "cv-documents", storage_path_pdf, pdf_local, "application/pdf")
             uploaded_paths.append(storage_path_pdf)
 
+        # Standing review (Finding 643, 2026-12-25): this write used to have no
+        # guard at all - a real, reachable race through this file's own
+        # fail_stale_jobs() (STALE_AFTER_MINUTES=60), run from a SECOND
+        # worker process while THIS one is still alive but just slow (the
+        # module's own docstring already names exactly this scenario: "two
+        # workers running at once - say a hosted worker plus someone running
+        # --once by hand"). That second worker can mark this exact job
+        # 'failed' while this worker is still mid-build (the LibreOffice
+        # conversion or a Storage upload can genuinely take that long). When
+        # this worker then finishes, writing here unconditionally silently
+        # resurrects the job back to 'ready' with this now-superseded
+        # result - discarding the stale-reclaim's own verdict and, if the
+        # user already retried after seeing 'failed' (a brand-new
+        # generated_cvs row - requestTenderCv()/queueStandardCvs() never
+        # reuse the same row), leaving a stale extra 'ready' row for
+        # compliance-data.ts's own unordered .find() to pick between.
+        # Same "check right before a write that can no longer be filtered
+        # itself" discipline as Findings 622/634's own fix for this
+        # identical gap in the sibling extract_cv_fields.py/
+        # process_onboarding_jobs.py bridges' own process_upload().
+        current = supabase_request(url, key, "GET", f"generated_cvs?id=eq.{job['id']}&select=status")
+        if not current or current[0].get("status") != "generating":
+            if uploaded_paths:
+                try:
+                    storage_remove(url, key, "cv-documents", uploaded_paths)
+                except Exception as e3:
+                    system_alerts.record("cv", f"Could not clean up {len(uploaded_paths)} orphaned Storage "
+                                         f"file(s) after a stale-reclaimed CV job finished late: "
+                                         f"{type(e3).__name__}: {e3}", "warning", exc=e3,
+                                         context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                                  "person_id": job.get("person_id"), "paths": uploaded_paths})
+            system_alerts.record("cv", f"CV job {job['id']} finished generating, but its row was no longer "
+                                       "'generating' (most likely stale-reclaimed while this worker was still "
+                                       "working) - the result was NOT saved, to avoid overwriting whatever newer "
+                                       "attempt is now in progress or already stored.", "error",
+                                 context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                          "person_id": job.get("person_id")})
+            print(f"[orphaned] {job['id']}: no longer 'generating' when this worker finished - result "
+                  "discarded, not overwritten")
+            return True
+
         supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}", {
             "status": "ready",
             "storage_path_docx": storage_path_docx,

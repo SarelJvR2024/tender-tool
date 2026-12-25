@@ -410,7 +410,89 @@ def test_process_job_cleans_up_storage_when_a_later_upload_fails():
           len(removed) == 1 and removed[0] == [uploads[0]], (uploads, removed))
 
 
+class RacingStaleReclaim:
+    """Models the real race (Finding 643): claim succeeds, a status GET
+    reflects whatever the job's row is CURRENTLY at (not what it was when
+    claimed), and the final completion PATCH is captured so the test can
+    assert whether it was even sent. `flip_on_docx_upload`, called from the
+    test's own storage_upload stub, simulates a SECOND worker's concurrent
+    fail_stale_jobs() sweep reclaiming this exact job as stale while THIS
+    worker is still mid-build - real and reachable per this file's own
+    docstring ("two workers running at once")."""
+    def __init__(self):
+        self.status = None
+        self.patches = []
+
+    def __call__(self, url, key, method, path, body=None):
+        if method == "PATCH" and path.startswith("generated_cvs") and "status=eq.requested" in path:
+            self.status = "generating"
+            return [{"id": "job-race"}]
+        if method == "GET" and path.startswith("generated_cvs?id=eq.job-race&select=status"):
+            return [{"status": self.status}]
+        if method == "PATCH" and path == "generated_cvs?id=eq.job-race":
+            self.patches.append(body)
+            self.status = body.get("status", self.status)
+            return [{"id": "job-race"}]
+        return []
+
+
+def test_process_job_does_not_resurrect_a_stale_reclaimed_job_back_to_ready():
+    print("process_job(): a job already marked 'failed' by a CONCURRENT fail_stale_jobs() sweep "
+          "(a second worker process, while this one is still alive but slow) must not be silently "
+          "resurrected back to 'ready' by this worker's own late-finishing completion write "
+          "(Finding 643 - the same unguarded-completion-write shape Findings 622/634 already fixed "
+          "in the sibling extract_cv_fields.py/process_onboarding_jobs.py bridges, independently "
+          "unfixed here)")
+    job = {"id": "job-race", "format": "sanral_keyperson", "detail": "full", "company_id": "c1", "person_id": "p1"}
+    queue = RacingStaleReclaim()
+    uploads, removed = [], []
+
+    def upload_stub(url, key, bucket, object_path, local_path, content_type):
+        uploads.append(object_path)
+        if object_path.endswith(".docx"):
+            # the concurrent second worker's stale-reclaim sweep, happening
+            # for real while THIS worker's own Storage upload is in flight
+            queue.status = "failed"
+
+    def remove_stub(url, key, bucket, object_paths):
+        removed.append(list(object_paths))
+
+    original_request = pcj.supabase_request
+    original_fetch = pcj.fetch_job_context
+    original_builder = pcj.generate_cv.build_sanral_keyperson
+    original_convert = pcj.generate_cv._convert_to_pdf
+    original_upload = pcj.storage_upload
+    original_remove = pcj.storage_remove
+    pcj.supabase_request = queue
+    pcj.fetch_job_context = lambda url, key, job: (
+        {"company": {"legal_name": "Klipcorp"}, "key_people": [{"name": "Jane Doe"}]}, None)
+    pcj.generate_cv.build_sanral_keyperson = lambda *a, **kw: FakeDoc()
+    pcj.generate_cv._convert_to_pdf = lambda docx_local, out_dir: docx_local.replace(".docx", ".pdf")
+    pcj.storage_upload = upload_stub
+    pcj.storage_remove = remove_stub
+    try:
+        result = pcj.process_job("https://x", "key", job, "/tmp")
+    finally:
+        pcj.supabase_request = original_request
+        pcj.fetch_job_context = original_fetch
+        pcj.generate_cv.build_sanral_keyperson = original_builder
+        pcj.generate_cv._convert_to_pdf = original_convert
+        pcj.storage_upload = original_upload
+        pcj.storage_remove = original_remove
+
+    check("process_job() still returns True (handled, not a crash)", result is True)
+    check("the job's row stays 'failed' - the stale-reclaim's own verdict - not silently flipped "
+          "back to 'ready' by this late-finishing worker (the bug this test guards)",
+          queue.status == "failed", queue.status)
+    check("no 'ready' completion PATCH was ever sent for this job",
+          not any(p.get("status") == "ready" for p in queue.patches), queue.patches)
+    check("every file this worker had already uploaded (.docx and .pdf - the race is only "
+          "discovered after both complete) is cleaned up, not left orphaned in Storage",
+          removed == [list(uploads)], (uploads, removed))
+
+
 test_crash_sets_completed_at()
+test_process_job_does_not_resurrect_a_stale_reclaimed_job_back_to_ready()
 test_fail_stale_jobs_survives_a_malformed_claimed_at()
 test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
 test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id()
