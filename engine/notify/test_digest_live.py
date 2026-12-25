@@ -486,9 +486,60 @@ def test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_clo
     check(items2 == [], f"a second run the same day reports nothing new (already seen), got {items2}")
 
 
+def test_document_expiry_signals_isolates_each_of_its_8_chained_sources():
+    """Finding 645 (standing QA/robustness review, compliance/reminders
+    rotation, 42nd lap): document_expiry_signals() chains 8 independent
+    Supabase-reading find_* calls with a bare `+`. Before this fix, one of
+    the 8 raising discarded every OTHER source's result too - not just the
+    broken one's - including sources that ran earlier in the chain and had
+    already succeeded. PR #559 (Finding 611) only wrapped the call site in
+    main() so the whole daily-digest run no longer crashes; it did nothing
+    about this function silently losing 7 good sources whenever the 8th one
+    fails. Reproduced directly: a company with a document inside the normal
+    reminder window (caught by find_due_documents, the FIRST of the 8 calls)
+    must still be reported even when a LATER call in the same chain
+    (find_held_registrations_lapsing_before_closing) raises."""
+    print("\ndocument_expiry_signals(): one of its 8 chained sources raising does not discard the other 7's real signals")
+    pgrest.ROWS.clear()
+    today = datetime.date(2026, 12, 1)
+    d = lambda n: (today + datetime.timedelta(days=n)).isoformat()  # noqa: E731
+    pgrest.ROWS.update({
+        "companies": [{"id": "co-isolated", "legal_name": "Isolation Test Co", "sars_tcs_pin_expiry": d(5)}],
+    })
+    watch_deadlines.supabase_request = pgrest.fake_request
+
+    real_fn = watch_deadlines.registration_reminders.find_held_registrations_lapsing_before_closing
+
+    def boom(*a, **kw):
+        raise RuntimeError("transient Supabase network blip")
+
+    alerts = []
+    real_record = daily_digest.system_alerts.record
+    daily_digest.system_alerts.record = lambda *a, **kw: alerts.append((a, kw))
+    watch_deadlines.registration_reminders.find_held_registrations_lapsing_before_closing = boom
+    try:
+        seen = {}
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            items = daily_digest.document_expiry_signals("u", "k", seen, today, watch_deadlines.DEFAULT_DOC_LEAD_DAYS)
+        out = buf.getvalue()
+    finally:
+        watch_deadlines.registration_reminders.find_held_registrations_lapsing_before_closing = real_fn
+        daily_digest.system_alerts.record = real_record
+
+    doc_items = [i for i in items if i.get("company_id") == "co-isolated"]
+    check(len(doc_items) == 1,
+          f"the earlier, successful source's real signal still reaches the digest despite a later source raising, got {items}")
+    check(len(alerts) == 1 and "held registrations lapsing before closing" in str(alerts[0]),
+          f"the broken source's own failure is recorded as a system alert, naming which source ({alerts})")
+    check("WARNING" in out and "held registrations lapsing before closing" in out,
+          f"...and printed, not silent ({out!r})")
+
+
 if __name__ == "__main__":
     test_submission_due_signals_survives_a_non_string_closing_date()
     test_submission_due_signals_uses_sast_calendar_day_not_a_naive_utc_slice()
     test_orphaned_field_provenance_owner_not_silently_dropped()
     test_document_expiry_signals_includes_documents_lapsing_before_a_tenders_closing()
+    test_document_expiry_signals_isolates_each_of_its_8_chained_sources()
     main()
