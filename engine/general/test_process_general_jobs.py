@@ -510,6 +510,98 @@ def test_run_pack_cleans_up_storage_when_a_later_upload_fails():
           (client.uploads, client.removed))
 
 
+class RecordsFieldProvenanceUpserts(FakeClient):
+    """upload() is a no-op (not exercised by this test); upsert() just
+    records (table, rows, on_conflict) - same minimal shape as
+    engine/pack/test_process_pack_jobs.py's own FakeClient.upsert()."""
+
+    def __init__(self, rows):
+        super().__init__(rows)
+        self.upserted = []
+
+    def upload(self, bucket, path, local, content_type):
+        pass
+
+    def upsert(self, table, rows, on_conflict):
+        self.upserted.append((table, rows, on_conflict))
+        return rows
+
+    def rpc(self, fn, args=None):
+        # send_pack_ready_email() is best-effort and not under test here -
+        # a missing rpc() would otherwise raise AttributeError from inside
+        # it and show up as an unrelated alert.
+        return []
+
+
+def test_run_pack_does_not_clobber_a_fresher_retrys_field_provenance_once_this_job_is_stale():
+    print("run_pack(): the field_provenance upsert (on_conflict=tender_pack_id,field_key) is keyed by the "
+          "SHARED tender pack, not this job's own id - unlike every other write in this function (storage "
+          "paths, the final 'ready'/'failed' PATCH), which are all scoped to job['id'] alone. A worker that is "
+          "slow but still alive past STALE_AFTER_MINUTES can have its OWN job row moved off 'generating' by a "
+          "concurrent fail_stale_jobs() sweep while a brand-new retry for the SAME tender pack (a fresh "
+          "pack_generation_jobs row, since the unique index only blocks 'requested'/'generating') claims, "
+          "builds and finishes first, writing its own correct field_provenance rows for the same tender pack. "
+          "Before this fix, the original slow worker then reached this same upsert with none of that awareness "
+          "and unconditionally overwrote those fresher, already-correct rows with its own stale values - the "
+          "'upsert can silently clobber a fresher attempt' angle Finding 634's own write-up (process_upload()/"
+          "onboarding_document_results) flagged as not yet checked for this file's structurally different, "
+          "Storage-adjacent result-artifact write - the exact twin of engine/pack/process_pack_jobs.py's own "
+          "identical gap (same fix, this bridge's own general-pack equivalent). Finding 641.")
+    job = {"id": "job-1", "status": "requested", "engine": "general", "kind": "generate_pack",
+           "company_id": "co-a", "tender_id": "t-a"}
+    client = RecordsFieldProvenanceUpserts([dict(job)])
+    tender = {"id": "t-a", "family": None, "document_requirements": {"forms": ["x"]},
+              "contract_no": "C-1", "buyer": "Test buyer", "description": "Test tender",
+              "closing_date": "2026-12-01T00:00:00Z"}
+    work_root = tempfile.mkdtemp(prefix="test_general_pack_field_provenance_stale_work_root_")
+
+    def fake_build_general_pack(manifest, local_docs, company, signatory, answers, tender, files,
+                                work_dir, out_pdf, evidence_items, cvs):
+        os.makedirs(work_dir, exist_ok=True)
+        open(out_pdf, "wb").close()
+        # Models the real concurrent interleaving: while THIS worker was
+        # still (slowly) building, a concurrent fail_stale_jobs() sweep
+        # already moved this exact job row off 'generating' - in practice
+        # because a newer retry for the same tender pack already claimed
+        # and finished its own, different job id and wrote its own correct
+        # field_provenance rows for the same pack.
+        client.rows[0]["status"] = "failed"
+        return {"manifest": {"verify_problems": [], "page_count": 11, "sections": [], "omitted": [],
+                             "by_hand": [], "form_results": [], "provenance_summary": [],
+                             "contents_pages": [], "checklist": [], "checklist_summary": []},
+                "outputs": {},
+                "provenance": [{"field_key": "a_forms.A8.litigation", "status": "confirmed",
+                                 "value": "stale value from the slow, superseded worker",
+                                 "reason": None, "source": "fill_a_forms.py"}]}
+
+    alerts = []
+    real_job_tender, real_own_pack, real_download, real_local_docs_for, real_gather, real_build, real_prov, real_record = (
+        pgj.job_tender, pgj.own_pack, pgj.download_tender_documents, pgj.bgp.local_docs_for,
+        pgj.gather_pack_inputs, pgj.bgp.build_general_pack, pgj.provenance_pack_id, pgj.system_alerts.record)
+    pgj.job_tender = lambda client, job: tender
+    pgj.own_pack = lambda client, job: None
+    pgj.download_tender_documents = lambda tender, dest_dir, fetch=None, client=None, sources=None: ([], [])
+    pgj.bgp.local_docs_for = lambda manifest, dirs, work_dir: {}
+    pgj.gather_pack_inputs = lambda client, job, tender, manifest, work, prefer_manifest_rules=False: ({}, {}, {}, None, [], [])
+    pgj.bgp.build_general_pack = fake_build_general_pack
+    pgj.provenance_pack_id = lambda client, job: "pack-xyz"  # a real pack - the write would otherwise be skipped anyway
+    pgj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        pgj.process_job(client, job, work_root, fetch=None)
+    finally:
+        pgj.job_tender, pgj.own_pack, pgj.download_tender_documents, pgj.bgp.local_docs_for, \
+            pgj.gather_pack_inputs, pgj.bgp.build_general_pack, pgj.provenance_pack_id = (
+            real_job_tender, real_own_pack, real_download, real_local_docs_for,
+            real_gather, real_build, real_prov)
+        pgj.system_alerts.record = real_record
+        shutil.rmtree(work_root, ignore_errors=True)
+
+    check("no field_provenance upsert was made once this job's own row had moved off 'generating'",
+          client.upserted == [], client.upserted)
+    check("a warning alert was recorded instead of silently skipping (or silently clobbering)",
+          any("field_provenance" in a[1] for a, kw in alerts), alerts)
+
+
 class FailsOnFirstTenderDocumentUpsert(FakeClient):
     """register_sanral_tender(): records every upload()/remove() call;
     raises on the FIRST tender_documents upsert, simulating an ordinary
@@ -598,6 +690,7 @@ def main():
     test_gather_pack_inputs_signatory_fallback()
     test_poll_once_does_not_abort_the_whole_pass_when_one_jobs_claim_fails()
     test_run_pack_cleans_up_storage_when_a_later_upload_fails()
+    test_run_pack_does_not_clobber_a_fresher_retrys_field_provenance_once_this_job_is_stale()
     test_register_sanral_tender_cleans_up_storage_when_the_upsert_that_follows_fails()
 
     print(f"\n{len(FAILS)} failure(s)")

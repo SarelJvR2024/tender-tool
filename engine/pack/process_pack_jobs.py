@@ -873,9 +873,43 @@ def process_job(client, job, work_root, keep=False):
             for e in entries:
                 seen[e["field_key"]] = e  # last write wins, same as process_general_jobs.py's own write
             if seen:
-                client.upsert("field_provenance", [{"tender_pack_id": job["tender_pack_id"],
-                                                     **{k: e[k] for k in ("field_key", "status", "value", "reason", "source")}}
-                                                    for e in seen.values()], "tender_pack_id,field_key")
+                # Finding 641 (standing review, worker/job-queue rotation):
+                # this upsert's own on_conflict key (tender_pack_id,
+                # field_key) is the SHARED tender pack, not this job's own
+                # id - unlike every other write in this function, which is
+                # scoped to job["id"] alone. A worker that is slow but still
+                # alive past STALE_AFTER_MINUTES can have its row moved off
+                # 'generating' by a concurrent fail_stale_jobs() sweep while
+                # a brand-new retry for the SAME tender pack (a fresh row -
+                # the unique index only blocks 'requested'/'generating', so
+                # requesting again once this one shows 'failed' is allowed)
+                # claims, builds and finishes first, writing its own correct
+                # field_provenance rows for this same tender pack. Without
+                # this check, the original, now-superseded worker then
+                # reached this upsert unconditionally and silently
+                # overwrote those fresher, already-correct rows with its own
+                # stale ones - the "upsert can silently clobber a fresher
+                # attempt" angle Finding 634's own write-up (process_upload()
+                # /onboarding_document_results) flagged as not yet checked
+                # for this file's structurally different, Storage-adjacent
+                # result-artifact write. Same "check right before a write
+                # that can no longer itself be filtered" discipline Finding
+                # 634 already uses, and the same job row fail_stale_jobs()
+                # and the claim above already gate on.
+                still = client.select("pack_generation_jobs", {"id": job["id"]})
+                if not still or still[0].get("status") != "generating":
+                    system_alerts.record("pack", "Skipped a stale SANRAL pack job's field_provenance write - this "
+                                         "job's row is no longer 'generating' (most likely a newer retry for the "
+                                         "same tender pack already finished) - writing it anyway would have "
+                                         "silently overwritten that fresher attempt's own, already-correct "
+                                         "field_provenance rows.", "warning",
+                                         context={"job_id": job["id"], "company_id": job.get("company_id"),
+                                                  "tender_id": job.get("tender_id"),
+                                                  "tender_pack_id": job.get("tender_pack_id")})
+                else:
+                    client.upsert("field_provenance", [{"tender_pack_id": job["tender_pack_id"],
+                                                         **{k: e[k] for k in ("field_key", "status", "value", "reason", "source")}}
+                                                        for e in seen.values()], "tender_pack_id,field_key")
 
         client.update("pack_generation_jobs", {"id": job["id"]}, {
             "status": "ready", "storage_path_pdf": pdf_remote, "output_files": uploaded,
