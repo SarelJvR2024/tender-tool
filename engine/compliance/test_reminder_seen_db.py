@@ -136,6 +136,59 @@ def part1():
     two_runs(lambda: mem, lambda: mem.tables.get("deadline_reminders_seen", []), "in-memory")
 
 
+def part1b_signal_isolation():
+    """Standing QA/robustness review, compliance/reminders rotation, 42nd
+    lap: main()'s 8 independent signal-finding calls (documents, person
+    credentials, catalog registrations, property documents, tender tasks,
+    and the 3 "lapses before closing" checks) used to share ONE try/except
+    with the seen-store load/save - a single transient failure reading ANY
+    one of them (a network blip, a PostgREST timeout) raised straight out
+    of main(), uncaught, discarding every OTHER signal that had already
+    been computed successfully and never writing the seen store or the
+    --out report at all, for EVERY company, not just the one with the bad
+    read. Reproduced directly below (tender_tasks made to raise) and fixed
+    by isolating each call the same way daily_digest.py's own main() already
+    isolates tender_tasks/readiness_changes (Finding 584) and
+    document_expiry_signals() (Finding 611)."""
+    print("Part 1b - a single signal's read failing must not lose the others, or stop the report being written")
+    co_a, co_b, person, task, tender = (str(uuid.uuid4()) for _ in range(5))
+    fixture.ROWS.clear()
+    fixture.ROWS.update(rows_for(co_a, co_b, person, task, tender))
+    real_fake_request = fixture.fake_request
+
+    def flaky_request(url, key, path):
+        table = path.split("?", 1)[0]
+        if table == "tender_tasks":
+            raise RuntimeError("simulated transient PostgREST failure reading tender_tasks")
+        return real_fake_request(url, key, path)
+
+    wd.supabase_request = flaky_request
+    mem = MemClient()
+    company_profiles.RestClient = lambda url, key: mem
+    os.environ["NEXT_PUBLIC_SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"] = "http://fake", "fake-key"
+    fixture.ALERTS.clear()
+
+    try:
+        report, out = run_cli()
+    except SystemExit as e:
+        check(False, f"a single failing signal (tender_tasks) must not abort the whole run (sys.exit({e.code}))")
+        wd.supabase_request = real_fake_request
+        return
+    wd.supabase_request = real_fake_request
+
+    check(len(report["documents"]) == 2 and len(report["person_credentials"]) == 1,
+          f"the OTHER, already-successfully-computed signals (2 COIDs, 1 ECSA) still reach the report - {report}")
+    check(report["tasks"] == [], "the failing signal's own section is empty, not left stale or crashing")
+    check("WARNING: tender tasks could not be read" in out, "a WARNING is printed naming the failing section")
+    check(any(a["p_source"] == "deadlines" and a["p_severity"] == "error" and "tender tasks" in a["p_message"]
+             for a in fixture.ALERTS),
+          f"a system_alerts 'error' (not 'critical' - the run itself did not fail) names the failing section, "
+          f"got {fixture.ALERTS}")
+    rows = mem.tables.get("deadline_reminders_seen", [])
+    check(any(r["company_id"] == co_a and r["kind"] == "document" for r in rows),
+          "the seen store still gets written for the signals that DID succeed, despite the one that didn't")
+
+
 def part2(psql):
     import daily_digest
     from test_manual_intake import Client
@@ -214,6 +267,7 @@ if __name__ == "__main__":
     import tempfile
     OUT = tempfile.mkdtemp()
     part1()
+    part1b_signal_isolation()
     psql = os.environ.get("REMINDER_PSQL")
     if psql:
         part2(psql)
