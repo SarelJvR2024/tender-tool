@@ -47,12 +47,108 @@
 //
 // Run: node --experimental-strip-types scripts/send-corrigendum-alerts.ts
 // Needs: NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, RESEND_API_KEY
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { createClient } from "@supabase/supabase-js";
 import { corrigendumAlertEmail } from "../lib/emailTemplatesTier1.ts";
 import { sendTransactionalEmail } from "../lib/resendEmail.ts";
 import { criticalBidRecipients } from "../lib/notificationRecipients.ts";
 import { changesForDoc, isCorrigendumCandidate, type WatchedDocRow } from "../lib/corrigendumAlerts.ts";
 import { parseSenderCliArgs, printDryRunTable, testIdempotencyKey, type DryRunRow } from "../lib/senderCliArgs.ts";
+
+type SupabaseService = SupabaseClient;
+
+export type CorrigendumSendContext = {
+  watchedDocumentId: string;
+  companyId: string;
+  tenderId: string;
+  contractNo: string;
+  subject: string;
+  html: string;
+  text: string;
+};
+
+export type CorrigendumSendResult = { sent: number; skippedAlreadySent: number };
+
+/**
+ * Sends one rendered corrigendum/addendum alert to each address in
+ * `sendTo`, independently isolated per recipient.
+ *
+ * Finding 644 (standing solution-architect review, notify rotation):
+ * PR #557 (Finding 609) added row/candidate-level isolation around this
+ * script's own per-candidate read/render/send sequence in `main()` (a
+ * try/catch around the whole loop body), but that same diff's own
+ * per-recipient loop - over `sendTo`, this company's full
+ * `criticalBidRecipients()` list, NOT a single address - was left exactly
+ * as it was before: a bare `for` loop with no isolation of its own, nested
+ * one level inside the new row-level catch. The established fact every
+ * sibling fix in this window relies on (see PR #557's own header comment,
+ * and Findings 623/630/633/637) still applies here: `claim_notification`,
+ * `sendTransactionalEmail`, and `record_notification_sent` can each
+ * genuinely throw/reject rather than resolve to `{ error }` on a real
+ * network failure. `criticalBidRecipients()` returns EVERY registered
+ * `company_members` email for a company, unconditionally, by design (see
+ * `lib/notificationRecipients.ts`'s own header) - so any company with more
+ * than one registered member hits this loop on every real run. Before this
+ * fix, one recipient's own transient failure (claim throwing, send
+ * throwing, or the log-write throwing) propagated straight out of this
+ * loop and was caught only by PR #557's own outer, per-candidate catch -
+ * silently losing every OTHER recipient's alert for the exact same
+ * tender/document too, not just the broken recipient's. Confirmed real
+ * below with a fake client whose `claim_notification` rejects for the
+ * first of two recipients: before this fix, the second recipient's own
+ * claim/send/log was never even attempted.
+ */
+export async function sendCorrigendumAlertToRecipients(
+  supabase: SupabaseService,
+  sendTo: string[],
+  ctx: CorrigendumSendContext,
+  testRecipient: string | null,
+): Promise<CorrigendumSendResult> {
+  let sent = 0;
+  let skippedAlreadySent = 0;
+  for (const email of sendTo) {
+    try {
+      const realKey = `corrigendum-${ctx.watchedDocumentId}-${ctx.companyId}-${email}`;
+      const idempotencyKey = testRecipient ? testIdempotencyKey(realKey) : realKey;
+      const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
+        p_idempotency_key: idempotencyKey,
+        p_notification_type: "corrigendum_alert",
+      });
+      if (claimError) {
+        console.error(`claim_notification failed for ${idempotencyKey}`, claimError);
+        continue;
+      }
+      if (!claimed) {
+        skippedAlreadySent++;
+        continue;
+      }
+
+      const result = await sendTransactionalEmail({ to: email, subject: ctx.subject, html: ctx.html, text: ctx.text, from: "ops" });
+      if (result.status === "sent") sent++;
+      else console.log(`  ${result.status} -> ${email} (${ctx.contractNo})`);
+
+      const { error: logError } = await supabase.rpc("record_notification_sent", {
+        p_idempotency_key: idempotencyKey,
+        p_notification_type: "corrigendum_alert",
+        p_recipient_email: email,
+        p_company_id: ctx.companyId,
+        p_tender_id: ctx.tenderId,
+        p_subject: ctx.subject,
+        p_status: result.status,
+        p_resend_id: result.status === "sent" ? result.resendId : null,
+        p_error: result.status === "failed" ? result.error : null,
+      });
+      if (logError) console.error("record_notification_sent failed for corrigendum_alert", logError);
+    } catch (e) {
+      console.error(
+        `corrigendum alert to ${email} failed for watched_document ${ctx.watchedDocumentId}, company ${ctx.companyId} - skipping this recipient only, other recipients for the same candidate still processed`,
+        e,
+      );
+      continue;
+    }
+  }
+  return { sent, skippedAlreadySent };
+}
 
 async function main() {
   const { dryRun, companyId: scopeCompanyId, testRecipient } = parseSenderCliArgs(process.argv.slice(2));
@@ -149,39 +245,22 @@ async function main() {
     }
 
     const sendTo = testRecipient ? [testRecipient] : recipients;
-    for (const email of sendTo) {
-      const realKey = `corrigendum-${row.watched_document_id}-${row.company_id}-${email}`;
-      const idempotencyKey = testRecipient ? testIdempotencyKey(realKey) : realKey;
-      const { data: claimed, error: claimError } = await supabase.rpc("claim_notification", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: "corrigendum_alert",
-      });
-      if (claimError) {
-        console.error(`claim_notification failed for ${idempotencyKey}`, claimError);
-        continue;
-      }
-      if (!claimed) {
-        skippedAlreadySent++;
-        continue;
-      }
-
-      const result = await sendTransactionalEmail({ to: email, subject, html, text, from: "ops" });
-      if (result.status === "sent") sent++;
-      else console.log(`  ${result.status} -> ${email} (${tender.contract_no ?? tender.id})`);
-
-      const { error: logError } = await supabase.rpc("record_notification_sent", {
-        p_idempotency_key: idempotencyKey,
-        p_notification_type: "corrigendum_alert",
-        p_recipient_email: email,
-        p_company_id: row.company_id,
-        p_tender_id: tender.id,
-        p_subject: subject,
-        p_status: result.status,
-        p_resend_id: result.status === "sent" ? result.resendId : null,
-        p_error: result.status === "failed" ? result.error : null,
-      });
-      if (logError) console.error("record_notification_sent failed for corrigendum_alert", logError);
-    }
+    const { sent: sentThisRow, skippedAlreadySent: skippedThisRow } = await sendCorrigendumAlertToRecipients(
+      supabase,
+      sendTo,
+      {
+        watchedDocumentId: row.watched_document_id,
+        companyId: row.company_id,
+        tenderId: tender.id,
+        contractNo: tender.contract_no ?? tender.id,
+        subject,
+        html,
+        text,
+      },
+      testRecipient,
+    );
+    sent += sentThisRow;
+    skippedAlreadySent += skippedThisRow;
   }
 
   if (dryRun) {
