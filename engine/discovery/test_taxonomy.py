@@ -205,6 +205,28 @@ def part1():
     check(x["status"] == "differs" and "couldn't categorise" in x["note"], "uncategorised by Tender Tool: the buyer's category is offered as a hint")
     check(tax.etenders_crosscheck(["catering"], "Some Entry Not On The Site") ["status"] == "unmapped", "an entry no category lists -> unmapped")
     check(tax.etenders_crosscheck(["catering"], None) is None, "no site category -> no cross-check (never guessed)")
+
+    # Found 2026-12-26 (QA pass, discovery rotation): etenders_crosscheck()'s
+    # "agrees" check was one-sided. It already covered the tender being
+    # categorised at a SPECIFIC discipline while the buyer's own eTenders
+    # entry maps to that discipline's GROUP (the comment above `agree`
+    # explains that direction). It never covered the opposite, equally real
+    # direction: Tender Tool only matched the GROUP (no specific discipline
+    # recognised from the title/description - taxonomy.coverage()'s own
+    # tracked "group_only" bucket), and the buyer's eTenders entry maps to a
+    # CHILD of that very group. The two are not in conflict - same group,
+    # just not drilled down to the discipline - but the cross-check reported
+    # "differs" with a "not the categories read from the text - check by
+    # hand" note, which is exactly the misleading false-alarm the Discovery
+    # card's "differs - check" chip (app/app/discovery/page.tsx) is meant to
+    # avoid raising on a real agreement.
+    x = tax.etenders_crosscheck(["roads_civil"], "Construction")
+    check(x["status"] == "agrees" and "road_construction_upgrade" in x["matching_categories"],
+          f"group-only match (roads_civil) vs a buyer entry mapping to one of its own children "
+          f"(Construction -> Road construction & upgrade): agrees, not a false 'differs' ({x['status']}; {x['note'][:90]})")
+    x = tax.etenders_crosscheck(["buildings"], "Manufacture of furniture")
+    check(x["status"] == "differs", "a group-only match still genuinely differs from an entry mapping to an UNRELATED group's child")
+
     rel = {"title": XREF[2][0], "description": XREF[2][0], "procurement_category": "goods", "is_closed": True,
            "etenders_category": "Food and beverage service activities"}
     reading = assess_tender.read_release(rel, fetch_document=False)
