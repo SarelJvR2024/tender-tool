@@ -162,8 +162,21 @@ class Taxonomy:
             if c in self.by_slug:
                 ours.add(c)
                 ours.update(self.ancestors(c))
-        # a group the buyer's category maps to also agrees with any of its children
-        agree = [m for m in matching if m in ours or any(self.parent_of(c) == m for c in ours)]
+        # Symmetric: a group the buyer's category maps to also agrees with any
+        # of its children (`self.parent_of(c) == m`: OUR matched category `c`
+        # is specific, buyer's `m` maps to its group) - AND a group WE only
+        # matched also agrees with any of ITS children the buyer's category
+        # maps to (`self.parent_of(m) in ours`: the reverse - the tender was
+        # only categorised at the group level, no specific discipline read
+        # from the text, and the buyer's own entry happens to name one of
+        # that same group's disciplines). Before this, that second direction
+        # fell through to "differs" ("not the categories read from the text -
+        # check by hand") even though the two plainly agree at the group
+        # level - a false alarm on the Discovery card's "differs - check"
+        # chip for every tender Tender Tool could only place at group level
+        # (taxonomy.coverage()'s own "group_only" bucket - a real, tracked,
+        # non-trivial share of releases, not a corner case).
+        agree = [m for m in matching if m in ours or self.parent_of(m) in ours or any(self.parent_of(c) == m for c in ours)]
         uncategorised = not ours
         if agree:
             status, note = "agrees", f"The buyer filed it under \"{site}\", which matches {self.label(agree[0])}."
