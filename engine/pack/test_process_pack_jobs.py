@@ -620,6 +620,55 @@ def test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
           bool(by_id["job-second"].get("completed_at")))
 
 
+class AlreadyResolvedBeforeUpdate(FakeClient):
+    """Models the exact TOCTOU window fail_stale_jobs() itself has: TWO
+    concurrent sweeps (a hosted --loop worker and another invocation
+    overlapping - the realistic overlap Finding 643 already established for
+    this exact function) both select() the same stale row before either
+    one's update() lands. The OTHER sweep's own update() (not modelled here
+    - this fake starts after it already landed) has already flipped the
+    live row to 'failed'; THIS sweep's own select() had already returned
+    the pre-flip 'generating' snapshot (frozen at construction), so it
+    still tries to write it - but the real row is already 'failed' by the
+    time this update()'s own status=eq.generating filter is evaluated, so
+    it correctly matches nothing."""
+    def __init__(self, stale_snapshot, live_rows):
+        super().__init__(live_rows)
+        self._snapshot = stale_snapshot
+
+    def select(self, table, filters=None, order=None):
+        return [dict(r) for r in self._snapshot]
+
+
+def test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row():
+    print("fail_stale_jobs(): a SECOND, concurrent sweep whose own select() raced ahead of the "
+          "FIRST sweep's write must not log '[failed]' or fire its own duplicate 'was marked "
+          "failed' alert when its own update() (correctly blocked by the status=eq.generating "
+          "filter) matches nothing - Finding 643's own sibling gap: the status filter already "
+          "stops the WRITE from clobbering anything, but the ALERT used to fire unconditionally "
+          "regardless of whether this sweep's own write actually did anything")
+    now = datetime.datetime(2026, 12, 26, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    stale_started = now - datetime.timedelta(minutes=90)  # past STALE_AFTER_MINUTES=60
+    stale_snapshot = [{"id": "job-raced", "status": "generating", "engine": "sanral",
+                       "started_at": iso(stale_started), "company_id": "co-raced", "tender_id": "t-raced"}]
+    live_rows = [{"id": "job-raced", "status": "failed", "engine": "sanral",
+                 "started_at": iso(stale_started), "company_id": "co-raced", "tender_id": "t-raced",
+                 "completed_at": "2026-12-26T10:00:00Z", "error_message": "already handled by the other sweep"}]
+    client = AlreadyResolvedBeforeUpdate(stale_snapshot, live_rows)
+    alerts = []
+    real_record = ppj.system_alerts.record
+    ppj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        ppj.fail_stale_jobs(client, now=now)
+    finally:
+        ppj.system_alerts.record = real_record
+    check("this sweep's own no-op write fires no alert at all (the other sweep's own write "
+          "already alerted on the real incident)", len(alerts) == 0, alerts)
+    check("the real row, already resolved by the other sweep, is left exactly as that sweep left "
+          "it (not re-touched by this sweep's own no-op write)",
+          live_rows[0]["error_message"] == "already handled by the other sweep", live_rows[0])
+
+
 def test_sync_tender_requirements_and_b7_setup_alerts_carry_company_id():
     print("Finding 188: sync_tender_requirements()/sync_b7_setup()'s own 'could not read "
           "SETUP sheet' alerts carry company_id, read straight off the same row they already use")
@@ -828,6 +877,7 @@ def main():
     test_suggested_person_label_flags_a_real_override_even_when_unresolved()
     test_could_not_mark_a_failed_pack_job_as_failed_alert_carries_company_id()
     test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
+    test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row()
     test_sync_tender_requirements_and_b7_setup_alerts_carry_company_id()
     test_sync_tender_requirements_mid_batch_insert_failure_does_not_strand_a_tender_on_a_partial_position_list()
     test_cv_download_target_uses_the_safe_storage_path_not_the_raw_original_filename()

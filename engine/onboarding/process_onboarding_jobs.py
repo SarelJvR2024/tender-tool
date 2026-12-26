@@ -180,7 +180,7 @@ def fail_stale_uploads(url, key, now=None):
                 continue
             if existing:
                 try:
-                    supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{up['id']}&status=eq.classifying", {
+                    healed = supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{up['id']}&status=eq.classifying", {
                         "status": "classified", "classification_completed_at": _now_iso(), "classification_error": None})
                 except Exception as e:
                     system_alerts.record("onboarding_scan", f"Could not self-heal a stuck onboarding "
@@ -192,6 +192,20 @@ def fail_stale_uploads(url, key, now=None):
                     print(f"[skipped] onboarding_upload {up['id']}: could not self-heal to classified "
                           f"({type(e).__name__}: {e}) - the rest of this sweep continues")
                     continue
+                if not healed:
+                    # Standing review, 2026-12-26 (worker/job-queue rotation):
+                    # the status=eq.classifying filter above already stops a
+                    # concurrent fail_stale_uploads() run from clobbering a row
+                    # another run already resolved - but without this check,
+                    # THIS run still unconditionally logged "[recovered]" and
+                    # fired its own "self-healed" alert even when its own write
+                    # matched zero rows and changed nothing. Two overlapping
+                    # sweeps would then produce two alerts for one real
+                    # incident. Skip quietly - the run that actually wrote the
+                    # row already alerted on it.
+                    print(f"[skipped] onboarding_upload {up['id']}: no longer 'classifying' by the time this "
+                          "sweep's own self-heal write ran (already resolved elsewhere) - not re-alerting")
+                    continue
                 print(f"[recovered] onboarding_upload {up['id']}: stale 'classifying' since {claimed}, but its "
                       "result was already written - marked classified, not failed")
                 system_alerts.record("onboarding_scan", f"An onboarding document classification was stuck "
@@ -202,7 +216,7 @@ def fail_stale_uploads(url, key, now=None):
                                      context={"onboarding_upload_id": up["id"], "company_id": up.get("company_id")})
                 continue
             try:
-                supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{up['id']}&status=eq.classifying", {
+                updated = supabase_request(url, key, "PATCH", f"onboarding_uploads?id=eq.{up['id']}&status=eq.classifying", {
                     "status": "classification_failed", "classification_completed_at": _now_iso(),
                     "classification_error": f"The classification worker stopped mid-job (no result after "
                                             f"{STALE_AFTER_MINUTES} minutes). Upload this file again."})
@@ -214,6 +228,16 @@ def fail_stale_uploads(url, key, now=None):
                                      context={"onboarding_upload_id": up["id"], "company_id": up.get("company_id")})
                 print(f"[skipped] onboarding_upload {up['id']}: could not mark stale upload failed "
                       f"({type(e).__name__}: {e}) - the rest of this sweep continues")
+                continue
+            if not updated:
+                # Same gap, same fix, as the self-heal branch above: without
+                # this check, a second overlapping sweep's own no-op write
+                # (blocked correctly by the status filter) still unconditionally
+                # logged "[failed]" and fired its own "error"-severity "was
+                # marked failed" alert for an incident the first sweep already
+                # alerted on.
+                print(f"[skipped] onboarding_upload {up['id']}: no longer 'classifying' by the time this sweep's "
+                      "own write ran (already resolved elsewhere) - not re-alerting")
                 continue
             print(f"[failed] onboarding_upload {up['id']}: stale 'classifying' since {claimed}")
             system_alerts.record("onboarding_scan", f"An onboarding document classification was stuck for over "

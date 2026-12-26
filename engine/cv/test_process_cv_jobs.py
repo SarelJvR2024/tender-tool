@@ -119,7 +119,18 @@ def test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id():
 class FakeQueue:
     """Minimal GET/PATCH stand-in scoped to fail_stale_jobs()'s own exact
     call shapes (a plain status=eq.generating GET, a PATCH keyed on
-    id=eq.<id>&status=eq.generating) - no general filter parsing needed."""
+    id=eq.<id>&status=eq.generating) - no general filter parsing needed.
+
+    PATCH returns the matched (and updated) row(s), mirroring the real
+    supabase_request()'s own Prefer: return=representation behaviour - a
+    PATCH whose own status=eq.generating filter matches nothing (because
+    some other sweep/process already changed the row) returns [], exactly
+    like the real PostgREST response fail_stale_jobs()'s own no-op-detection
+    logic (Finding 643's own sibling gap) now relies on. Used to
+    unconditionally return [] regardless of whether a row was actually
+    matched and updated - which could never have caught that gap, since
+    "did this write actually match anything" was indistinguishable from "it
+    always returns this" in this fake."""
     def __init__(self, rows):
         self.rows = rows
 
@@ -128,10 +139,10 @@ class FakeQueue:
             return [dict(r) for r in self.rows if r["status"] == "generating"]
         if method == "PATCH":
             job_id = path.split("id=eq.")[1].split("&")[0]
-            for r in self.rows:
-                if r["id"] == job_id and r["status"] == "generating":
-                    r.update(body)
-            return []
+            matched = [r for r in self.rows if r["id"] == job_id and r["status"] == "generating"]
+            for r in matched:
+                r.update(body)
+            return matched
         raise ValueError(f"FakeQueue does not support {method}")
 
 
@@ -231,6 +242,70 @@ def test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
           by_id["job-second"]["status"] == "failed", by_id["job-second"])
     check("completed_at is set on the job that was actually marked failed",
           bool(by_id["job-second"].get("completed_at")))
+
+
+class AlreadyResolvedBeforeWrite(FakeQueue):
+    """Models the exact TOCTOU window fail_stale_jobs() itself has: TWO
+    concurrent sweeps (a hosted --loop worker and another invocation
+    overlapping - the realistic overlap Finding 643 already established for
+    this exact function) both GET the same stale row before either one's
+    PATCH lands. The first sweep's PATCH (not modelled here - this fake
+    starts AFTER it already landed) flips the row to 'failed'; THIS sweep's
+    own GET had already returned the pre-flip 'generating' snapshot (frozen
+    into `self.rows` at construction), so it still tries to write it -
+    but the real row (`live_rows`, matching the OTHER sweep's own view of
+    the table) is already 'failed' by the time this PATCH's own
+    status=eq.generating filter is evaluated, so it correctly matches
+    nothing."""
+    def __init__(self, stale_snapshot, live_rows):
+        super().__init__(stale_snapshot)
+        self.live_rows = live_rows
+
+    def __call__(self, url, key, method, path, body=None):
+        if method == "GET":
+            return [dict(r) for r in self.rows]  # the frozen, already-stale snapshot
+        if method == "PATCH":
+            job_id = path.split("id=eq.")[1].split("&")[0]
+            matched = [r for r in self.live_rows if r["id"] == job_id and r["status"] == "generating"]
+            for r in matched:
+                r.update(body)
+            return matched
+        raise ValueError(f"AlreadyResolvedBeforeWrite does not support {method}")
+
+
+def test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row():
+    print("fail_stale_jobs(): a SECOND, concurrent sweep whose own GET raced ahead of the FIRST "
+          "sweep's write must not log '[failed]' or fire its own duplicate 'was marked failed' "
+          "alert when its own PATCH (correctly blocked by the status=eq.generating filter) matches "
+          "nothing - Finding 643's own sibling gap: the status filter already stops the WRITE from "
+          "clobbering anything, but the ALERT used to fire unconditionally regardless of whether "
+          "this sweep's own write actually did anything")
+    now = datetime.datetime(2026, 12, 26, 12, 0, tzinfo=datetime.timezone.utc)
+    stale = (now - datetime.timedelta(minutes=90)).isoformat()  # past STALE_AFTER_MINUTES=60
+    # This sweep's own GET already returned this row as 'generating' (frozen below);
+    # by the time this sweep's PATCH actually runs, the FIRST sweep has already
+    # resolved the real row to 'failed'.
+    stale_snapshot = [{"id": "job-raced", "company_id": "co-raced", "person_id": "p-raced",
+                       "status": "generating", "claimed_at": stale}]
+    live_rows = [{"id": "job-raced", "company_id": "co-raced", "person_id": "p-raced",
+                 "status": "failed", "claimed_at": stale, "completed_at": "2026-12-26T10:00:00Z",
+                 "error_message": "already handled by the other sweep"}]
+    queue = AlreadyResolvedBeforeWrite(stale_snapshot, live_rows)
+    alerts = []
+    original_request, original_record = pcj.supabase_request, pcj.system_alerts.record
+    pcj.supabase_request = queue
+    pcj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        pcj.fail_stale_jobs("https://x", "key", now=now)
+    finally:
+        pcj.supabase_request = original_request
+        pcj.system_alerts.record = original_record
+
+    check("this sweep's own no-op write fires no alert at all (the other sweep's own write already "
+          "alerted on the real incident)", len(alerts) == 0, alerts)
+    check("the real row, already resolved by the other sweep, is left exactly as that sweep left it "
+          "(not re-touched by this sweep's own no-op write)",
+          live_rows[0]["error_message"] == "already handled by the other sweep", live_rows[0])
 
 
 def test_adapt_person_row_carries_sacpcmp_date_through():
@@ -413,6 +488,7 @@ def test_process_job_cleans_up_storage_when_a_later_upload_fails():
 test_crash_sets_completed_at()
 test_fail_stale_jobs_survives_a_malformed_claimed_at()
 test_fail_stale_jobs_survives_a_write_failure_marking_one_stale_job_failed()
+test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row()
 test_could_not_mark_a_failed_cv_job_as_failed_alert_carries_company_id()
 test_adapt_person_row_carries_sacpcmp_date_through()
 test_adapt_person_row_carries_ecsa_and_sacpcmp_expiry_through()
