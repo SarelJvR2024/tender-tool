@@ -607,6 +607,16 @@ def _digits(s):
     return re.sub(r"\D", "", s or "")
 
 
+# How close together evidence_in_text()'s "chunks" fallback requires a quote's
+# individual words to land, in the normalised (single-spaced) CV text, before
+# treating them as one split label/value pair or wrapped table cell rather than
+# unrelated words that merely both occur somewhere in the document. Generous
+# enough for a real wrapped cell/label (a handful of other cells' worth of
+# padding between them after _norm() collapses runs of spaces) without being
+# wide enough to span unrelated sections of a multi-page CV.
+CHUNK_PROXIMITY_WINDOW = 120
+
+
 def evidence_in_text(evidence, norm_text):
     if not evidence:
         return False
@@ -620,9 +630,27 @@ def evidence_in_text(evidence, norm_text):
     if len(squeezed) >= 8 and squeezed in re.sub(r"[^a-z0-9]", "", norm_text):
         return True
     # pdftotext -layout can put a cell on two lines or split a long label from
-    # its value; accept the quote when every 4+ char chunk of it is present.
+    # its value; accept the quote when every 4+ char chunk of it is present -
+    # IN ORDER AND CLOSE TOGETHER, not just present somewhere, anywhere, in the
+    # whole (possibly multi-page) document. `all(c in norm_text for c in chunks)`
+    # used to accept the quote the instant each individual word occurred ANYWHERE
+    # in the document, in any order, however far apart - so a hallucinated value
+    # with a fabricated quote stitched from ordinary words that each happen to
+    # occur separately, in unrelated sentences, came back "verified": True with
+    # no warning, defeating the whole point of this anti-hallucination check.
+    # Reproduced directly: a CV mentioning "ECSA" in one section with no date at
+    # all, and, in an unrelated project description, the unrelated year "2016" -
+    # the phrase "Member of ECSA, registered 2016" never appears anywhere in the
+    # CV, but evidence_in_text() returned True for it anyway. A bounded window
+    # (CHUNK_PROXIMITY_WINDOW) keeps the real, narrow case this fallback exists
+    # for (a label/value pair or table cell split across one adjacent line) -
+    # chunks land close together there - while rejecting words scattered across
+    # a whole document. Chunks must still appear in the same order as the quote.
     chunks = [c for c in re.split(r"[^a-z0-9@./()-]+", e) if len(c) >= 4]
-    return bool(chunks) and all(c in norm_text for c in chunks)
+    if not chunks:
+        return False
+    pattern = r".{0,%d}" % CHUNK_PROXIMITY_WINDOW
+    return re.search(pattern.join(re.escape(c) for c in chunks), norm_text) is not None
 
 
 def normalise_date(raw):
