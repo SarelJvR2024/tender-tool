@@ -262,6 +262,77 @@ def test_fail_stale_uploads_self_heals_a_row_whose_result_was_already_written():
           any(a[0][0] == "onboarding_scan" and a[0][2] == "warning" and "self-healed" in a[0][1] for a in alerts), alerts)
 
 
+class StaleListRacedAheadOfResolution(FakeDB):
+    """Models the exact TOCTOU window fail_stale_uploads() itself has: TWO
+    concurrent sweeps (a hosted --loop worker and another invocation
+    overlapping - the realistic overlap Finding 643 already established for
+    this exact bug class) both GET the same 'classifying' row before either
+    one's own write lands. The OTHER sweep's own write (not modelled here -
+    this fake starts after it already landed) has already resolved the live
+    row (to 'classification_failed', or self-healed to 'classified'); THIS
+    sweep's own initial scan (the first onboarding_uploads?status=eq.
+    classifying GET) had already returned the pre-resolution 'classifying'
+    snapshot (frozen at construction), so it still tries to act on it - but
+    its own existing-result check and PATCH both run against the real,
+    already-resolved live table, so its own write's status=eq.classifying
+    filter correctly matches nothing."""
+    def __init__(self, live_rows, stale_snapshot):
+        super().__init__(live_rows)
+        self._stale_snapshot = stale_snapshot
+        self._scanned = False
+
+    def __call__(self, url, key, method, path, body=None):
+        if method == "GET" and not self._scanned and path.startswith("onboarding_uploads?status=eq.classifying"):
+            self._scanned = True
+            return [dict(r) for r in self._stale_snapshot]
+        return super().__call__(url, key, method, path, body)
+
+
+def test_fail_stale_uploads_does_not_double_alert_when_another_sweep_already_resolved_the_row():
+    print("fail_stale_uploads(): a SECOND, concurrent sweep whose own initial scan raced ahead of "
+          "the FIRST sweep's write must not log '[failed]'/'[recovered]' or fire its own duplicate "
+          "alert when its own write (correctly blocked by the status=eq.classifying filter) matches "
+          "nothing - Finding 643's own sibling gap, both on the plain mark-failed write and the "
+          "self-heal write: the status filter already stops the WRITE from clobbering anything, but "
+          "the ALERT used to fire unconditionally regardless of whether this sweep's own write "
+          "actually did anything")
+    import datetime
+    now = datetime.datetime(2026, 12, 26, 12, 0, tzinfo=datetime.timezone.utc)
+    old = (now - datetime.timedelta(minutes=30)).isoformat()  # past STALE_AFTER_MINUTES=10
+    stale_snapshot = [
+        {"id": "raced-fail", "status": "classifying", "company_id": "co-fail", "classification_claimed_at": old},
+        {"id": "raced-heal", "status": "classifying", "company_id": "co-heal", "classification_claimed_at": old},
+    ]
+    # The real rows, already resolved by the OTHER sweep by the time this sweep's own writes run.
+    live_rows = [
+        {"id": "raced-fail", "status": "classification_failed", "company_id": "co-fail",
+         "classification_claimed_at": old, "classification_error": "already handled by the other sweep"},
+        {"id": "raced-heal", "status": "classified", "company_id": "co-heal",
+         "classification_claimed_at": old, "classification_error": None},
+    ]
+    db = StaleListRacedAheadOfResolution(live_rows, stale_snapshot)
+    db.tables["onboarding_document_results"] = [
+        {"id": "r1", "onboarding_upload_id": "raced-heal", "review_status": "pending_review"}]
+    alerts = []
+    original, original_record = poj.supabase_request, poj.system_alerts.record
+    poj.supabase_request = db
+    poj.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        poj.fail_stale_uploads("url", "key", now=now)
+    finally:
+        poj.supabase_request = original
+        poj.system_alerts.record = original_record
+    check("neither no-op write (plain fail or self-heal) fires an alert - the other sweep's own "
+          "write already alerted on each real incident", len(alerts) == 0, alerts)
+    rows = {r["id"]: r for r in db.tables["onboarding_uploads"]}
+    check("the mark-failed row, already resolved by the other sweep, is left exactly as that sweep "
+          "left it", rows["raced-fail"]["classification_error"] == "already handled by the other sweep",
+          rows["raced-fail"])
+    check("the self-heal row, already resolved by the other sweep, is left exactly as that sweep "
+          "left it (still 'classified', not reverted or double-written)",
+          rows["raced-heal"]["status"] == "classified", rows["raced-heal"])
+
+
 def test_fail_stale_uploads_alerts_carry_company_id():
     print("fail_stale_uploads(): its own 3 system_alerts all carry company_id, like every other "
           "onboarding_scan alert in this file")
@@ -623,6 +694,7 @@ def main():
     test_claim_upload_is_atomic_a_second_claim_on_the_same_row_fails()
     test_fail_stale_uploads_marks_old_classifying_rows_failed_and_leaves_fresh_ones_alone()
     test_fail_stale_uploads_self_heals_a_row_whose_result_was_already_written()
+    test_fail_stale_uploads_does_not_double_alert_when_another_sweep_already_resolved_the_row()
     test_fail_stale_uploads_alerts_carry_company_id()
     test_fail_stale_uploads_survives_a_read_failure_checking_for_an_existing_result()
     test_fail_stale_uploads_survives_a_self_heal_write_failure()

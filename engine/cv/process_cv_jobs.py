@@ -405,7 +405,7 @@ def fail_stale_jobs(url, key, now=None):
             # claimed_at ValueError) already protects the PARSE; this
             # protects the WRITE the same way.
             try:
-                supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}&status=eq.generating", {
+                updated = supabase_request(url, key, "PATCH", f"generated_cvs?id=eq.{job['id']}&status=eq.generating", {
                     "status": "failed", "completed_at": _now_iso(),
                     "error_message": f"The CV builder stopped mid-job (no result after {STALE_AFTER_MINUTES} "
                                      "minutes). Nothing was produced - request the CV again.",
@@ -418,6 +418,26 @@ def fail_stale_jobs(url, key, now=None):
                                               "person_id": job.get("person_id"), "claimed_at": claimed})
                 print(f"[skipped] {job['id']}: could not mark stale job failed ({type(e).__name__}: {e}) - "
                       "the rest of this sweep continues")
+                continue
+            if not updated:
+                # Standing review, 2026-12-26 (worker/job-queue rotation): this
+                # SELECT-then-PATCH sweep has no lock between the two - two
+                # concurrent fail_stale_jobs() runs (a hosted --loop worker and
+                # another invocation overlapping, the same realistic overlap
+                # already documented elsewhere in this file) can both SELECT the
+                # identical stale row before either one's PATCH lands. The
+                # status=eq.generating filter above already stops the SECOND
+                # run's write from clobbering anything - that race was already
+                # closed - but this run still unconditionally printed "[failed]"
+                # and fired an "error"-severity alert claiming IT marked the job
+                # failed, even though its own write matched zero rows and did
+                # nothing. That is a false, duplicate alert: whoever reads
+                # system_alerts sees two "worker died mid-job" errors for one
+                # real incident. Skip quietly instead - the row is already in
+                # whatever state the other run (or a legitimate completion)
+                # left it in, and that run already alerted on it.
+                print(f"[skipped] {job['id']}: no longer 'generating' by the time this sweep's own write ran "
+                      "(already resolved elsewhere) - not re-alerting")
                 continue
             print(f"[failed] {job['id']}: stale 'generating' since {claimed}")
             system_alerts.record("cv", f"A CV job was stuck in 'generating' for over {STALE_AFTER_MINUTES} minutes "

@@ -980,7 +980,7 @@ def fail_stale_jobs(client, now=None):
             # (the malformed started_at ValueError) already protects the
             # PARSE; this protects the WRITE the same way.
             try:
-                client.update("pack_generation_jobs", {"id": job["id"], "status": "generating"}, {
+                updated = client.update("pack_generation_jobs", {"id": job["id"], "status": "generating"}, {
                     "status": "failed", "completed_at": _ts(),
                     "error_message": f"The pack builder stopped mid-job (no result after {STALE_AFTER_MINUTES} "
                                      "minutes). Nothing was produced - request the pack again."})
@@ -992,6 +992,22 @@ def fail_stale_jobs(client, now=None):
                                               "tender_id": job.get("tender_id"), "started_at": started})
                 print(f"[skipped] {job['id']}: could not mark stale job failed ({type(e).__name__}: {e}) - "
                       "the rest of this sweep continues")
+                continue
+            if not updated:
+                # Standing review, 2026-12-26 (worker/job-queue rotation): the
+                # status=eq.generating filter above already stops a concurrent
+                # fail_stale_jobs() run from clobbering a row another run (or a
+                # legitimate late completion) already resolved - but without
+                # this check, THIS run still unconditionally logged "[failed]"
+                # and fired its own "error"-severity "was marked failed" alert
+                # even when its own write matched zero rows and changed
+                # nothing. Two overlapping sweeps (a hosted --loop worker and
+                # another invocation, the exact overlap this file's own
+                # process_pending() already documents as real) would then
+                # produce two alerts for one real incident. Skip quietly - the
+                # run that actually wrote the row already alerted on it.
+                print(f"[skipped] {job['id']}: no longer 'generating' by the time this sweep's own write ran "
+                      "(already resolved elsewhere) - not re-alerting")
                 continue
             print(f"[failed] {job['id']}: stale 'generating' since {started}")
             system_alerts.record("pack", f"A SANRAL pack job was stuck in 'generating' for over {STALE_AFTER_MINUTES} "
