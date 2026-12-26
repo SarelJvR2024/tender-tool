@@ -23,13 +23,14 @@ sample file on disk unless .save() is called, which this test never does.
 Run: python3 engine/test_sanral_fill.py
 """
 import os
+import re
 import sys
 import tempfile
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from sanral_fill import Workbook  # noqa: E402
+from sanral_fill import Workbook, fill_company_front  # noqa: E402
 
 SAMPLE = os.path.join(HERE, "..", "templates", "samples", "R.334-030-2025.1F_ran.xlsm")
 SHEET = "TEND 1X"
@@ -100,6 +101,42 @@ with tempfile.TemporaryDirectory() as d:
 wb3 = Workbook(SAMPLE)
 check("a real sample workbook still opens normally, unaffected by the guard",
       SHEET in wb3.sheet_path, list(wb3.sheet_path))
+
+print("\nWorkbook.set_dropdown(): a cell whose ONLY linked control(s) lack "
+      "fmlaRange (a CheckBox, not a listbox/combobox - 81 real ctrlProp parts "
+      "in this exact sample are exactly that) must raise a clean, actionable "
+      "error, not a bare message-less StopIteration (standing review, "
+      "2026-12-26). Simulates a future SANRAL template edition swapping "
+      "TEND 1X!C33's combobox for a checkbox, or a corrupted ctrlProp part.")
+with tempfile.TemporaryDirectory() as d:
+    corrupt = os.path.join(d, "corrupt.xlsm")
+    zin = zipfile.ZipFile(SAMPLE)
+    with zipfile.ZipFile(corrupt, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "xl/ctrlProps/ctrlProp1.xml":
+                # ctrlProp1.xml is confirmed (live, against this exact sample)
+                # to be the control linked to TEND 1X!C33 - strip its
+                # fmlaRange, the one attribute that distinguishes a
+                # listbox/combobox from a CheckBox.
+                before = data
+                data = re.sub(rb' fmlaRange="[^"]+"', b"", data)
+                check("ctrlProp1.xml is TEND 1X!C33's own control and really "
+                      "carries fmlaRange before this test strips it",
+                      b"fmlaLink=\"$C$33\"" in before and b"fmlaRange" in before and b"fmlaRange" not in data)
+            zout.writestr(item, data)
+
+    wb4 = Workbook(corrupt)
+    co = {"name": "Test Co (Pty) Ltd", "bee_proof_type": "certificate", "bee_proof_expiry": "2030-01-01"}
+    try:
+        fill_company_front(wb4, co, closing_date="2026-01-01")
+        check("fill_company_front() raises instead of silently mis-setting C33", False, "no exception raised")
+    except StopIteration:
+        check("fill_company_front() raises a clean, actionable error, not a bare StopIteration", False,
+              "StopIteration leaked through set_dropdown()")
+    except KeyError as e:
+        check("fill_company_front() raises a clean KeyError naming the sheet/cell",
+              "TEND 1X!C33" in str(e), str(e))
 
 if FAILS:
     print(f"\n{len(FAILS)} FAILURE(S): " + ", ".join(FAILS))
