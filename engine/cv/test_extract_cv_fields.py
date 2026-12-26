@@ -812,6 +812,80 @@ def test_email_verification_survives_line_wrap():
     check(not prop2["person"]["email"]["verified"], "a hallucinated email with no basis in the CV is still flagged")
 
 
+def test_evidence_in_text_requires_proximity_not_whole_document_scatter():
+    """Standing QA/robustness review, CV/intake rotation (2026-12-26): evidence_in_text()'s
+    third fallback ("chunks") was meant for one narrow real case - a label/value pair or a
+    table cell pdftotext -layout put on two adjacent lines - per its own comment: "pdftotext
+    -layout can put a cell on two lines or split a long label from its value; accept the quote
+    when every 4+ char chunk of it is present." But the implementation never actually checked
+    adjacency at all: `all(c in norm_text for c in chunks)` is true the moment each individual
+    word of the quote occurs ANYWHERE in the whole (possibly multi-page) CV, in any order, no
+    matter how far apart - including in completely unrelated sentences.
+
+    This defeats the entire step-6 anti-hallucination promise this module's own docstring makes
+    ("a value whose quote isn't really in the CV ... is flagged, so the review screen leaves it
+    unticked by default"): the AI can hallucinate a precise value (e.g. an ECSA registration
+    date the CV never actually gives) together with a fabricated "evidence" quote stitched from
+    common words that each happen to occur separately elsewhere in the document, and it comes
+    back from validate_proposal() as verified=True with zero warnings - pre-ticked for the
+    reviewer to accept without a second look, exactly the opposite of what the review screen is
+    supposed to show for an unsupported value.
+
+    Reproduced directly, end to end through the real validate_proposal(): a CV that mentions
+    "Member of ECSA" in one section (no date at all) and, in a completely unrelated project
+    description several lines later, the unrelated year "2016" (when a project reached
+    completion) - the phrase "Member of ECSA, registered 2016" never appears anywhere in the
+    CV, but each of its 4+ char words ("member", "ecsa", "registered", "2016") does, separately.
+    """
+    print("9. evidence_in_text()'s chunk fallback requires real proximity, not whole-document word scatter")
+    cv_text = """CURRICULUM VITAE
+
+Name: Thabo Nkosi
+Role: Senior Civil Engineer
+
+PROFESSIONAL MEMBERSHIPS
+Member of ECSA (Engineering Council of South Africa).
+Member of SAICE.
+
+QUALIFICATIONS
+BEng (Civil Engineering), University of Pretoria, 2010
+
+OTHER
+The company's CIDB grading certificate is registered and current.
+
+PROJECT EXPERIENCE
+N3 Toll Route Upgrade, SANRAL
+Position: Resident Engineer
+This project reached practical completion in 2016.
+"""
+    norm_text = x._norm(cv_text)
+    fabricated_evidence = "Member of ECSA, registered 2016"
+    check(fabricated_evidence.lower() not in norm_text,
+          "sanity check: the fabricated phrase genuinely does not appear in the CV as written")
+    check(not x.evidence_in_text(fabricated_evidence, norm_text),
+          "a quote stitched from words scattered across unrelated sentences must NOT verify as present")
+
+    # End to end through the real pipeline: a hallucinated ecsa_date with this
+    # fabricated evidence must not come back pre-ticked "verified".
+    data = {"document_kind": "cv", "document_kind_reason": "A CV",
+            "person": [{"field": "name", "value": "Thabo Nkosi", "evidence": "Name: Thabo Nkosi"},
+                       {"field": "ecsa_date", "value": "2016-03-05", "evidence": fabricated_evidence}],
+            "projects": [], "other_registrations": [], "parse_problems": []}
+    prop, _ = x.validate_proposal(data, cv_text, [])
+    check(not prop["person"]["ecsa_date"]["verified"],
+          f"a hallucinated date with scattered-word 'evidence' must be flagged unverified, got {prop['person']['ecsa_date']}")
+    check(prop["person"]["ecsa_date"]["warnings"],
+          "an unverified value must carry the reviewer-facing warning, not silently verify with none")
+
+    # Mirror case: the real, narrow scenario this fallback exists for - a label split
+    # from its value across an adjacent line break in a narrow table/form column -
+    # must still be tolerated (no regression).
+    wrapped_cv_text = "Registration number:\nECSA 20169999, registered 2016-03-05\n"
+    wrapped_norm = x._norm(wrapped_cv_text)
+    check(x.evidence_in_text("Registration number: ECSA 20169999", wrapped_norm),
+          "a label/value pair genuinely split across one adjacent line break is still tolerated")
+
+
 def test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap():
     print("supabase_request_all(): a table with more matching rows than PostgREST's own "
           "db-max-rows cap (same bug class as Finding 252/253 - this file's own "
@@ -854,6 +928,7 @@ def main():
         test_ocr(docx_path, tmp)
         test_sa_id_redaction_line_break()
         test_email_verification_survives_line_wrap()
+        test_evidence_in_text_requires_proximity_not_whole_document_scatter()
         test_supabase_request_all_paginates_past_postgrests_own_db_max_rows_cap()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
