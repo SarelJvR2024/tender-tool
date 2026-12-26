@@ -395,7 +395,30 @@ class Workbook:
         ref = ref.replace("$", "")
         ctrls = self.controls.get(sheet, {}).get(ref)
         if not ctrls: raise KeyError(f"No dropdown linked to {sheet}!{ref}")
-        rng = next(r for _, r in ctrls if r)
+        # QA pass, 2026-12-26: every control linked to `ref` CAN lack
+        # fmlaRange - that attribute only exists on a listbox/combobox
+        # control, not a CheckBox (confirmed live: 81 of the 948 ctrlProp
+        # parts in the real R.334-030-2025.1F sample are CheckBox controls
+        # with fmlaLink but no fmlaRange at all). dropdown_options() right
+        # above already defaults this same lookup to None for exactly that
+        # reason; this sibling used a bare next() with no default, so the
+        # one real call site that reaches an all-checkbox cell (a future
+        # SANRAL template edition that swaps a position's combobox for a
+        # checkbox at the same cell, or any corrupted ctrlProp part) raised
+        # a bare, message-less StopIteration instead of a clean, actionable
+        # error - reproduced directly against a corrupted real sample
+        # (TEND 1X!C33's own listbox control with fmlaRange stripped out)
+        # via both set_dropdown() directly and the real fill_company_front().
+        # process_pack_jobs.py's own generic `except Exception` stops the
+        # worker crashing, but a bare StopIteration gives the Tender
+        # Workspace no information about which cell or field failed - the
+        # same "unhelpful raw error instead of a clean message" shape
+        # fill_tender.py's own comment on the key_persons KeyError already
+        # describes for this exact file family.
+        rng = next((r for _, r in ctrls if r), None)
+        if rng is None:
+            raise KeyError(f"No dropdown linked to {sheet}!{ref} (only a non-dropdown control, e.g. a checkbox, "
+                            "is linked to this cell)")
         opts = self.options(rng, sheet)
         # resolve_option: exact label, else SANRAL's other spelling of the same
         # code - Book 1's key-person list (T-24/T-26) prints "PL(T)", "DS(T)"...
