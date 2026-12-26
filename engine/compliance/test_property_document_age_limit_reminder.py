@@ -176,11 +176,75 @@ def part4_add_months_leap_day_clamp():
     check(clamped == datetime.date(2029, 2, 28), f"2028-02-29 + 12 months clamps to 2029-02-28, got {clamped}")
 
 
+def part5_valid_until_does_not_silently_waive_the_age_limit():
+    """Finding (standing review, 2026-12-26): Finding 421 fixed the case
+    where valid_until is null for pest_control_certificate/sapoa_grading -
+    but left `if valid_until: return valid_until` unconditional, so a row
+    that DOES carry a valid_until (the upload form offers that field for
+    every type, including these two - nothing in the schema or the form
+    stops it) lets that single date silently waive the 12-month age limit
+    entirely, however stale issued_on is. app/lib/properties.ts's own
+    tooOld() - the one other place this same "still valid?" fact is
+    computed - never even looks at valid_until (its own type signature only
+    picks document_type/issued_on): it flags a stale pest control
+    certificate "Older than 12 months" unconditionally, valid_until or not.
+    So a document the Properties page itself marks non-compliant in red
+    produced - before this fix - ZERO reminder, ever, the moment someone
+    filled in any valid_until at all, no matter how far out. The fix: for
+    the two age-limited types, the effective expiry is whichever of
+    valid_until/the age-limit date is EARLIER - not whichever happens to be
+    set - exactly mirroring tooOld()'s own "the age limit always applies"
+    rule, while leaving every other type's existing valid_until-only
+    behaviour (part1's building_insurance check) unchanged."""
+    print("5. find_due_property_documents(): a stated valid_until must not waive the type's own 12-month age limit")
+    fixture.ROWS.clear()
+    fixture.ROWS.update({
+        "companies": [{"id": "co1", "legal_name": "Age-Limit Test Co"}],
+        "company_properties": [{"id": "prop1", "company_id": "co1", "label": "Lichtenburg office"}],
+        "property_documents": [
+            # Issued 400 days ago (35 days past the 12-month limit - the
+            # SAME stale certificate part1 already confirms reads "expired"
+            # with no valid_until) - but this one ALSO carries a valid_until
+            # 700 days in the future (a real shape: some pest control firms
+            # print their own "valid until" date on the certificate). The
+            # tender's own age-limit rule (and tooOld()) doesn't care what
+            # the certificate itself claims - it is still 35 days overdue.
+            {"id": "pd-stale-but-far-valid-until", "company_id": "co1", "property_id": "prop1",
+             "document_type": "pest_control_certificate", "reference_number": "PC-9",
+             "issued_on": issued(400), "valid_until": D(700)},
+            # The opposite direction, confirming the fix is symmetric, not
+            # a one-way special case: issued only 10 days ago (nowhere near
+            # the 12-month limit) but the certificate itself states a
+            # valid_until only 5 days out - the MORE restrictive date
+            # (valid_until) must still win, exactly as it already did
+            # before this fix for every type.
+            {"id": "pd-fresh-but-short-valid-until", "company_id": "co1", "property_id": "prop1",
+             "document_type": "sapoa_grading", "reference_number": "SG-9",
+             "issued_on": issued(10), "valid_until": D(5)},
+        ],
+        "tender_packs": [],
+        "tenders": [],
+    })
+    wd.supabase_request = fixture.fake_request
+    seen = {}
+    due = rr.find_due_property_documents("u", "k", seen, TODAY, wd.DEFAULT_DOC_LEAD_DAYS)
+    by = {d["property_document_id"]: d for d in due}
+    check(by.get("pd-stale-but-far-valid-until", {}).get("status") == "expired"
+          and by["pd-stale-but-far-valid-until"]["days_left"] == -35,
+          "a pest control certificate 35 days past its 12-month age limit is reported EXPIRED even though it "
+          f"carries a valid_until 700 days out, got {by.get('pd-stale-but-far-valid-until')}")
+    check(by.get("pd-fresh-but-short-valid-until", {}).get("status") == "renew_soon"
+          and by["pd-fresh-but-short-valid-until"]["days_left"] == 5,
+          "a SAPOA grading nowhere near its own 12-month age limit is still reported against its OWN, more "
+          f"restrictive stated valid_until (5 days), got {by.get('pd-fresh-but-short-valid-until')}")
+
+
 def main():
     part1_renew_soon_and_expired()
     part2_renew_soon_boundary()
     part3_lapses_before_closing()
     part4_add_months_leap_day_clamp()
+    part5_valid_until_does_not_silently_waive_the_age_limit()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 

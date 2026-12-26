@@ -65,23 +65,55 @@ def _add_months_clamped(d, months):
 
 def _effective_property_expiry(document_type, issued_on, valid_until):
     """The date find_due_property_documents()/find_property_documents_
-    lapsing_before_closing() should treat as this document's expiry: the
-    real valid_until when the certificate has one, else issued_on plus the
-    type's own age limit (PROPERTY_DOCUMENT_MAX_AGE_MONTHS) when it doesn't.
-    None if neither applies - exactly like a row with no valid_until did
-    before this fix, for every OTHER document type (title deed, building
-    insurance, ...), which genuinely have no expiry concept at all and are
-    correctly still never reminded."""
-    if valid_until:
-        return valid_until
+    lapsing_before_closing() should treat as this document's expiry.
+
+    For the 14 document types with no age-limit rule at all (title deed,
+    building insurance, ...): the real valid_until when the certificate has
+    one, else None - unchanged, these genuinely have no expiry concept
+    besides whatever the document itself states.
+
+    For the two age-limited types (PROPERTY_DOCUMENT_MAX_AGE_MONTHS -
+    pest_control_certificate, sapoa_grading): standing review, 2026-12-26,
+    following up on Finding 421. That fix made issued_on + the type's own
+    age limit apply whenever valid_until was null - but left `if
+    valid_until: return valid_until` unconditional otherwise, so a row that
+    DOES carry a valid_until (nothing in the schema or the upload form
+    stops one being entered for these two types either - some pest control
+    firms print their own "valid until" date on the certificate) let that
+    one date silently waive the 12-month age limit entirely, however stale
+    issued_on got. That's inconsistent with the only OTHER place this same
+    "still valid?" fact is computed, app/lib/properties.ts's own tooOld():
+    it never even looks at valid_until (its own type signature only picks
+    document_type/issued_on) - it flags a stale pest control certificate
+    "Older than 12 months" unconditionally, valid_until or not, because the
+    tender's own rule ("issued within 12 months") is an unconditional cap
+    on the document's age, not something the document itself can waive by
+    declaring a later date. Confirmed live: a company's Properties page
+    showed a GREEN "Current" status chip (from expiryStatus(valid_until))
+    directly above a RED "Older than 12 months - ... won't accept it" line
+    (from tooOld(), same row) - the two halves of the SAME page already
+    disagreed before this fix, and the reminder pipeline sided with the
+    wrong (green) half, so the document responsible for that red warning
+    got zero proactive reminder for as long as its valid_until stayed out
+    far enough. Fixed by treating valid_until and the age-limit date as two
+    independent facts and reporting whichever is EARLIER - not whichever
+    happens to be set. A row with only one of the two still gets exactly
+    that one (unchanged for every existing case, including a type with no
+    age-limit rule at all, and an age-limited row with no valid_until)."""
     max_months = PROPERTY_DOCUMENT_MAX_AGE_MONTHS.get(document_type)
-    if not max_months or not issued_on:
-        return None
-    try:
-        issued = datetime.date.fromisoformat(str(issued_on)[:10])
-    except ValueError:
-        return None
-    return _add_months_clamped(issued, max_months).isoformat()
+    if not max_months:
+        return valid_until or None
+    age_limit_expiry = None
+    if issued_on:
+        try:
+            issued = datetime.date.fromisoformat(str(issued_on)[:10])
+        except ValueError:
+            issued = None
+        if issued is not None:
+            age_limit_expiry = _add_months_clamped(issued, max_months).isoformat()
+    if valid_until and age_limit_expiry:
+        return valid_until if str(valid_until)[:10] <= age_limit_expiry else age_limit_expiry
+    return valid_until or age_limit_expiry
 
 
 def _wd():
