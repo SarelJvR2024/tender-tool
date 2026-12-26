@@ -63,7 +63,7 @@ def _add_months_clamped(d, months):
     return datetime.date(year, month, day)
 
 
-def _effective_property_expiry(document_type, issued_on, valid_until):
+def _effective_property_expiry(document_type, issued_on, valid_until, company_id=None, property_document_id=None):
     """The date find_due_property_documents()/find_property_documents_
     lapsing_before_closing() should treat as this document's expiry: the
     real valid_until when the certificate has one, else issued_on plus the
@@ -71,7 +71,28 @@ def _effective_property_expiry(document_type, issued_on, valid_until):
     None if neither applies - exactly like a row with no valid_until did
     before this fix, for every OTHER document type (title deed, building
     insurance, ...), which genuinely have no expiry concept at all and are
-    correctly still never reminded."""
+    correctly still never reminded.
+
+    QA pass, 2026-12-26 (Finding 650): the original try/except here only
+    ever covered fromisoformat() - the exact next line, _add_months_
+    clamped()'s own `datetime.date(year, month, day)` call, was NOT
+    guarded, even though it can raise the identical ValueError
+    ("year 10000 is out of range") for a perfectly well-FORMED but
+    out-of-range issued_on, e.g. a fat-fingered or sentinel "9999-05-01"
+    (a real-world "no real date" placeholder some systems use) on a
+    pest_control_certificate/sapoa_grading row - the only two document
+    types this function ever does arithmetic on. Confirmed live: one such
+    row, for one company, raised straight out of this function, out of the
+    `for r in rows` loop in BOTH find_due_property_documents() and
+    find_property_documents_lapsing_before_closing(), losing every OTHER
+    company's property-document reminder in that same call - and since
+    watch_deadlines.main() wraps this whole batch in one try/except, the
+    ENTIRE deadline-watch run for every company's documents, person
+    credentials, registrations and tasks aborted with it, not just
+    property documents. Now treated exactly like any other malformed date
+    the rest of this module already handles (days_until()'s own docstring):
+    recorded as a system alert, returned as None ("can't tell, no reminder
+    due"), never raised."""
     if valid_until:
         return valid_until
     max_months = PROPERTY_DOCUMENT_MAX_AGE_MONTHS.get(document_type)
@@ -79,9 +100,14 @@ def _effective_property_expiry(document_type, issued_on, valid_until):
         return None
     try:
         issued = datetime.date.fromisoformat(str(issued_on)[:10])
+        return _add_months_clamped(issued, max_months).isoformat()
     except ValueError:
+        _wd().system_alerts.record(
+            "deadlines", f"A property document's issued_on ({issued_on!r}) can't be used to compute its "
+            f"{max_months}-month age-limit expiry - skipped, not treated as due, until it's corrected.",
+            "warning", context={"issued_on": str(issued_on), "document_type": document_type,
+                                 "company_id": company_id, "property_document_id": property_document_id})
         return None
-    return _add_months_clamped(issued, max_months).isoformat()
 
 
 def _wd():
@@ -270,7 +296,8 @@ def find_due_property_documents(url, key, seen, today, lead_days):
     companies = _names(url, key, "companies", "legal_name", {r["company_id"] for r in rows})
     due = []
     for r in rows:
-        expiry = _effective_property_expiry(r["document_type"], r.get("issued_on"), r.get("valid_until"))
+        expiry = _effective_property_expiry(r["document_type"], r.get("issued_on"), r.get("valid_until"),
+                                            company_id=r["company_id"], property_document_id=r["id"])
         if not expiry:
             continue
         prefix = f"propdoc::{r['id']}::valid_until"
@@ -382,7 +409,8 @@ def find_property_documents_lapsing_before_closing(url, key, seen, today, lead_d
         if to_closing < 0:
             continue
         for r in company_rows:
-            expiry = _effective_property_expiry(r["document_type"], r.get("issued_on"), r.get("valid_until"))
+            expiry = _effective_property_expiry(r["document_type"], r.get("issued_on"), r.get("valid_until"),
+                                                company_id=r["company_id"], property_document_id=r["id"])
             if not expiry:
                 continue
             left = wd.days_until(expiry, today)  # None (alert recorded) for a malformed date
