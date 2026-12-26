@@ -216,26 +216,55 @@ def main(argv=None):
                 lost = [k for k in EXPECTED.get(sample, {}).get("typed_keys", []) if k not in confirmed]
                 if lost:
                     failed.append(f"{run_key}: not typed onto the PDF: {lost}")
-            sig = signature(m, pack)
-            base_path = os.path.join(args.store, run_key + (".manifest" if args.no_pack else "") + ".json")
-            if not os.path.exists(base_path):
-                json.dump(sig, open(base_path, "w"), indent=1)
-                status = "baseline stored"
-                clean.append(run_key)
-            else:
-                old = json.load(open(base_path))
-                diffs = [k for k in sig if json.loads(json.dumps(sig[k])) != old.get(k)]
-                if diffs:
-                    flagged.append(f"{run_key}: changed {diffs}")
-                    status = f"FLAGGED - changed: {diffs}"
-                else:
+            # Finding 646 (standing QA/robustness review, non-SANRAL pack
+            # rotation): Finding 640's own fix (PR #588) wrapped the per-
+            # SAMPLE extraction step a few lines above in a try/except, but
+            # stopped right where THIS block starts - the very next adjacent
+            # step in the same loop. base_path is this harness's own on-disk
+            # cache (state/general_harness_baselines/), not a version-
+            # controlled fixture, and can end up truncated/corrupt the same
+            # ordinary way this codebase already treats as a real risk
+            # elsewhere (a run killed mid-write by an OOM, a CI timeout, a
+            # container restart). Before this fix, one such corrupt baseline
+            # file raised json.JSONDecodeError straight out of json.load(),
+            # with nothing catching it anywhere up to main() itself -
+            # abandoning the whole run with a raw traceback instead of this
+            # harness's own "N clean, N flagged, N failed" report, and
+            # silently never even reaching every OTHER run_key queued after
+            # it, in this sample (other companies) or any later sample -
+            # exactly the shape Finding 640 fixed one step earlier, just not
+            # carried the one adjacent step further. Confirmed real by
+            # reproducing it directly (test_general_harness.py): a hand-
+            # corrupted baseline for one (company, sample) pair lost a
+            # second, genuinely healthy sample queued right after it.
+            try:
+                sig = signature(m, pack)
+                base_path = os.path.join(args.store, run_key + (".manifest" if args.no_pack else "") + ".json")
+                if not os.path.exists(base_path):
+                    json.dump(sig, open(base_path, "w"), indent=1)
+                    status = "baseline stored"
                     clean.append(run_key)
-                    status = "matches baseline"
-            extra = ""
-            if pack:
-                pm = pack["manifest"]
-                extra = f" {pm['page_count']}p, prov {pm['provenance_summary']}, omitted {len(pm['omitted'])}"
-            print(f"   {company_name}: {status}{extra}")
+                else:
+                    old = json.load(open(base_path))
+                    diffs = [k for k in sig if json.loads(json.dumps(sig[k])) != old.get(k)]
+                    if diffs:
+                        flagged.append(f"{run_key}: changed {diffs}")
+                        status = f"FLAGGED - changed: {diffs}"
+                    else:
+                        clean.append(run_key)
+                        status = "matches baseline"
+                extra = ""
+                if pack:
+                    pm = pack["manifest"]
+                    extra = f" {pm['page_count']}p, prov {pm['provenance_summary']}, omitted {len(pm['omitted'])}"
+                print(f"   {company_name}: {status}{extra}")
+            except Exception as e:
+                # Never overwritten with a fresh baseline on its own - same
+                # "don't silently paper over a bad state" discipline as the
+                # rest of this codebase's own writes; a human should look at
+                # why this one is unreadable.
+                failed.append(f"{run_key}: baseline comparison crashed: {type(e).__name__}: {e}")
+                print(f"   {company_name}: CRASH comparing against the stored baseline: {type(e).__name__}: {e}")
 
     shutil.rmtree(work_root, ignore_errors=True)
     print(f"\n{len(clean)} clean, {len(flagged)} flagged, {len(failed)} failed")
