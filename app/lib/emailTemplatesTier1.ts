@@ -176,6 +176,18 @@ export function corrigendumAlertEmail(opts: {
   const action = closingChange ? "Closing Date Changed (Addendum)" : "Addendum Published";
   const subject = tenderSubject({ reference: opts.reference, action, buyer: opts.buyerShortName });
 
+  // Each row carries BOTH an HTML-escaped `value` (for the `html` body
+  // below, via infoCard()) and a raw, unescaped `textValue` (for the
+  // plain-text body) - two different renderings of the same fact, not one
+  // reused for both. Finding 651: this used to build the text body by
+  // `.replace(/<[^>]+>/g, "")`-stripping TAGS off the already-escaped
+  // `value` - a no-op, since escapeHtml() never produces tags, only
+  // entities (&amp;/&lt;/&gt;/&quot;). A real buyer addendum quote
+  // containing any of those characters (common in SA tender/BOQ text, e.g.
+  // "Civil & Structural works") rendered correctly in the HTML body but
+  // showed the literal escaped entities in the plain-text one - the exact
+  // MIME part a text-only client, plain-text preview or screen reader
+  // actually uses.
   const rows = opts.changes.map((c) => {
     // Finding 446: a cancelled briefing (c.date === null, c.cancelled true)
     // must be checked BEFORE the closing_date/briefing date-formatting
@@ -183,15 +195,24 @@ export function corrigendumAlertEmail(opts: {
     // on a null date is Invalid Date, formatDate(null) would render nothing
     // useful) and has no way to say "cancelled" at all.
     if (c.kind === "briefing" && c.cancelled) {
-      return { label: "Briefing date", value: "Cancelled or no longer compulsory", emphasis: "warning" as const };
+      return { label: "Briefing date", value: "Cancelled or no longer compulsory", textValue: "Cancelled or no longer compulsory", emphasis: "warning" as const };
     }
     if (c.kind === "closing_date" || c.kind === "briefing") {
       const date = c.date as string; // the only other shape this branch can see - cancelled is handled above
       const direction = c.previousDate && new Date(date) > new Date(c.previousDate) ? "moved later" : c.previousDate ? "moved earlier" : "now set";
       const label = c.kind === "closing_date" ? "Closing date" : "Briefing date";
-      return { label, value: `${escapeHtml(formatDate(date) ?? date)} (${direction}${c.previousDate ? `, was ${escapeHtml(formatDate(c.previousDate) ?? c.previousDate)}` : ""})`, emphasis: "warning" as const };
+      const formattedDate = formatDate(date) ?? date;
+      const formattedPrevious = c.previousDate ? formatDate(c.previousDate) ?? c.previousDate : null;
+      const suffix = `(${direction}${formattedPrevious ? `, was ${formattedPrevious}` : ""})`;
+      return {
+        label,
+        value: `${escapeHtml(formattedDate)} (${direction}${formattedPrevious ? `, was ${escapeHtml(formattedPrevious)}` : ""})`,
+        textValue: `${formattedDate} ${suffix}`,
+        emphasis: "warning" as const,
+      };
     }
-    return { label: c.label, value: escapeHtml(c.quote.slice(0, 160)) };
+    const rawQuote = c.quote.slice(0, 160);
+    return { label: c.label, value: escapeHtml(rawQuote), textValue: rawQuote };
   });
 
   const html = layout(
@@ -205,7 +226,7 @@ export function corrigendumAlertEmail(opts: {
     `${opts.reference}: the buyer published an addendum.`,
     { appUrl: opts.appUrl, badgeText: opts.buyerShortName, recipientContext: { kind: "tender", tenderReference: opts.reference, companyName: opts.companyName } }
   );
-  const text = `${opts.reference} (${opts.buyerShortName}) - addendum published.\n${rows.map((r) => `${r.label}: ${r.value.replace(/<[^>]+>/g, "")}`).join("\n")}\n\n${opts.appUrl}/tenders/${opts.tenderId}`;
+  const text = `${opts.reference} (${opts.buyerShortName}) - addendum published.\n${rows.map((r) => `${r.label}: ${r.textValue}`).join("\n")}\n\n${opts.appUrl}/tenders/${opts.tenderId}`;
   return { subject, html, text };
 }
 
