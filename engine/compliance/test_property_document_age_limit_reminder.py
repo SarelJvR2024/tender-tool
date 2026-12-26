@@ -176,11 +176,76 @@ def part4_add_months_leap_day_clamp():
     check(clamped == datetime.date(2029, 2, 28), f"2028-02-29 + 12 months clamps to 2029-02-28, got {clamped}")
 
 
+def part5_out_of_range_issued_on_does_not_crash_the_whole_batch():
+    """Finding 650 (standing review, 2026-12-26): _effective_property_expiry()'s
+    own try/except only ever covered fromisoformat() - the very next line,
+    _add_months_clamped()'s own datetime.date(year, month, day) call, was
+    NOT guarded, even though it raises the identical ValueError for a
+    perfectly well-FORMED but out-of-range issued_on (e.g. a fat-fingered or
+    sentinel "9999-05-01" - some systems really do use a far-future
+    placeholder like that to mean "no real date") on a
+    pest_control_certificate/sapoa_grading row - the only two types this
+    function ever does arithmetic on. Confirmed real before this fix: one
+    such row, for one company, raised straight out of find_due_property_
+    documents()'s/find_property_documents_lapsing_before_closing()'s own
+    `for r in rows` loop, losing every OTHER company's property-document
+    reminder in that same call - and since watch_deadlines.main() wraps
+    this whole batch in one try/except, the ENTIRE deadline-watch run
+    (every company's documents, person credentials, registrations, tasks)
+    aborted with it, not just property documents."""
+    print("5. find_due_property_documents()/find_property_documents_lapsing_before_closing(): "
+          "an out-of-range issued_on (e.g. a '9999-...' sentinel/typo) doesn't crash the whole batch")
+    fixture.ROWS.clear()
+    fixture.ROWS.update({
+        "companies": [{"id": "co-good", "legal_name": "Good Co"}, {"id": "co-bad", "legal_name": "Corrupted Co"}],
+        "company_properties": [
+            {"id": "prop-good", "company_id": "co-good", "label": "Good Prop"},
+            {"id": "prop-bad", "company_id": "co-bad", "label": "Bad Prop"},
+        ],
+        "property_documents": [
+            # A genuinely due reminder for a DIFFERENT, healthy company - must
+            # survive the other company's corrupted row.
+            {"id": "pd-good", "company_id": "co-good", "property_id": "prop-good", "document_type": "building_insurance",
+             "reference_number": "POL-1", "issued_on": None, "valid_until": D(10)},
+            # The corrupted row: well-formed ISO date, but a year so far out
+            # that issued + 12 months overflows datetime.date's own range.
+            {"id": "pd-bad", "company_id": "co-bad", "property_id": "prop-bad", "document_type": "pest_control_certificate",
+             "reference_number": "PC-BAD", "issued_on": "9999-05-01", "valid_until": None},
+        ],
+        "tender_packs": [{"company_id": "co-good", "tender_id": "t1"}, {"company_id": "co-bad", "tender_id": "t2"}],
+        "tenders": [{"id": "t1", "contract_no": "GOOD-1", "title": "closes in 100 days", "status": "open",
+                    "closing_date": D(100) + "T10:00:00+00:00"},
+                   {"id": "t2", "contract_no": "BAD-1", "title": "closes in 100 days", "status": "open",
+                    "closing_date": D(100) + "T10:00:00+00:00"}],
+    })
+    wd.supabase_request = fixture.fake_request
+    alerts = []
+    real_record = wd.system_alerts.record
+    wd.system_alerts.record = lambda *a, **kw: alerts.append((a, kw)) or "test-alert"
+    try:
+        due = rr.find_due_property_documents("u", "k", {}, TODAY, wd.DEFAULT_DOC_LEAD_DAYS)
+        before = rr.find_property_documents_lapsing_before_closing("u", "k", {}, TODAY, wd.DEFAULT_DOC_LEAD_DAYS)
+    except Exception as e:
+        check(False, f"must not raise - raised {type(e).__name__}: {e}")
+        return
+    finally:
+        wd.system_alerts.record = real_record
+    check(len(due) == 1 and due[0]["property_document_id"] == "pd-good",
+          f"the healthy company's own genuinely-due building insurance reminder survives, got {due}")
+    check(before == [], f"the corrupted row has no sane expiry to report against any tender, got {before}")
+    check(len(alerts) == 2, f"both functions raised their own alert for the corrupted row ({alerts})")
+    for a, kw in alerts:
+        ctx = kw.get("context", {})
+        check(ctx.get("company_id") == "co-bad" and ctx.get("property_document_id") == "pd-bad",
+              f"...and each alert's context carries the company/row the bad data actually belongs to ({a}, {kw})")
+
+
 def main():
     part1_renew_soon_and_expired()
     part2_renew_soon_boundary()
     part3_lapses_before_closing()
     part4_add_months_leap_day_clamp()
+    part5_out_of_range_issued_on_does_not_crash_the_whole_batch()
     print(f"\n{len(FAILS)} failure(s)")
     sys.exit(1 if FAILS else 0)
 
