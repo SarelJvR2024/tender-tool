@@ -139,11 +139,19 @@ export function founderDailyDigestEmail(opts: {
 }): NotificationEmail {
   const metric = (n: number | null) => (n === null ? "Couldn't load" : String(n));
   const anyMetricFailed = opts.newSignupsLast24h === null || opts.activeSubscriptions === null || opts.closingWithin48h === null || opts.scoutBacklogCount === null;
+  // Bug found this pass: this used to check only closingWithin48h/
+  // scoutBacklogCount (the 2 counts this subject line quotes directly) -
+  // so when ONLY newSignupsLast24h or activeSubscriptions failed to load,
+  // the subject (what Sarel sees in his inbox list WITHOUT opening the
+  // email) confidently stated "3 closing in 48h, 1 flagged" with no hint
+  // anything failed, while the body - only visible once opened - correctly
+  // showed "Couldn't load" and the red warning banner. Now uses the same
+  // anyMetricFailed the body/banner already use, so the subject can never
+  // disagree with the body about whether every metric loaded.
   const subject = adminSubject({
-    summary:
-      opts.closingWithin48h === null || opts.scoutBacklogCount === null
-        ? "Daily digest - some metrics couldn't load"
-        : `Daily digest - ${opts.closingWithin48h} closing in 48h, ${opts.scoutBacklogCount} flagged`,
+    summary: anyMetricFailed
+      ? "Daily digest - some metrics couldn't load"
+      : `Daily digest - ${opts.closingWithin48h} closing in 48h, ${opts.scoutBacklogCount} flagged`,
   });
   const successPct = opts.workerJobSuccessRate && opts.workerJobSuccessRate.total > 0 ? Math.round((opts.workerJobSuccessRate.succeeded / opts.workerJobSuccessRate.total) * 100) : null;
 
