@@ -299,7 +299,7 @@ def read_document(doc, work_dir):
             doc["unreadable"] = "LibreOffice could not convert this legacy .doc"
     elif fmt == "txt":
         text = open(doc["path"], encoding="utf-8", errors="replace").read()
-    else:
+    elif not doc.get("unreadable"):
         # A file whose extension isn't one of the above (a raw scanned .jpg/
         # .png, or a title like "SBD Forms Part A.1" whose trailing ".1" was
         # mistaken for a real extension by download_tender_documents() -
@@ -309,6 +309,23 @@ def read_document(doc, work_dir):
         # the exact "silent wrong answer, not an empty one" this module's own
         # extract_requirements() docstring says never to produce. QA pass,
         # 2026-11-01.
+        #
+        # Standing review (general-pack rotation): this branch also catches
+        # format "zip" - collect_documents() already runs every entry through
+        # read_document() unconditionally (extract_requirements()'s own
+        # `[read_document(d, work_dir) for d in collect_documents(...)]`), and
+        # a zip that tripped the decompression-bomb guard or failed to open at
+        # all (zipfile.BadZipFile) already carries its OWN specific, actionable
+        # `unreadable` reason set by collect_documents() itself (e.g.
+        # "decompresses past the ... size guard - not extracted", "corrupt
+        # zip"). This branch used to run unconditionally and clobber that with
+        # the generic fallback text above - actively WRONG for a zip ("not a
+        # format this can read" when zip plainly is a format this reads) and
+        # actively misleading ("re-upload it as a PDF or Word document" is not
+        # the fix for an oversized/corrupt zip). The `not doc.get("unreadable")`
+        # guard leaves an already-diagnosed document's real reason alone, and
+        # still flags a genuinely undiagnosed, unrecognized format exactly as
+        # Finding 112 did.
         doc["unreadable"] = f"not a format this can read ({fmt or 'no file extension'}) - re-upload it as a PDF or Word document"
     doc["text"] = text or ""
     if not doc.get("unreadable") and fmt in ("pdf", "docx", "doc") and len(doc["text"].strip()) < 50:

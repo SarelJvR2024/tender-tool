@@ -483,6 +483,58 @@ def check_zip_decompression_bomb_is_capped():
               len(docs3) == 1 and docs3[0]["format"] == "txt" and not docs3[0].get("unreadable"), docs3)
 
 
+def check_zip_unreadable_reason_survives_read_document():
+    print("\nStanding review (general-pack rotation): read_document()'s own fallback 'else' "
+          "branch (Finding 112) unconditionally overwrote a zip's own specific, already-correct "
+          "unreadable reason from collect_documents() with a generic, misleading one")
+    import zipfile
+    with tempfile.TemporaryDirectory() as d:
+        # Decompression-bomb zip: collect_documents() already sets a specific,
+        # actionable reason ("decompresses past the ... size guard"). format is
+        # "zip", which read_document()'s if/elif chain has no branch for, so it
+        # falls into the generic fallback 'else' Finding 112 added - which must
+        # not clobber the reason already on the entry.
+        bomb_zip = os.path.join(d, "bomb.zip")
+        with zipfile.ZipFile(bomb_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+            zi = zipfile.ZipInfo("evil.docx")
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            with z.open(zi, "w") as f:
+                chunk = b"\x00" * (1024 * 1024)
+                for _ in range(301):
+                    f.write(chunk)
+        doc = req.collect_documents([bomb_zip], d)[0]
+        before = doc.get("unreadable")
+        check("collect_documents() itself already set a specific reason", bool(before) and "size guard" in before, before)
+        req.read_document(doc, d)
+        check("read_document() leaves that specific reason alone, not overwritten with the generic fallback",
+              doc.get("unreadable") == before, doc.get("unreadable"))
+        check("the generic, misleading 'not a format this can read ... re-upload it as a PDF' text never replaces it",
+              "not a format this can read" not in (doc.get("unreadable") or ""), doc.get("unreadable"))
+
+        # Corrupt zip: same shape, different specific reason.
+        corrupt_zip = os.path.join(d, "corrupt.zip")
+        with open(corrupt_zip, "wb") as f:
+            f.write(b"PK\x03\x04not a real zip at all" + b"x" * 100)
+        doc2 = req.collect_documents([corrupt_zip], d)[0]
+        before2 = doc2.get("unreadable")
+        check("collect_documents() flags the corrupt zip with its own specific reason", before2 == "corrupt zip", before2)
+        req.read_document(doc2, d)
+        check("read_document() leaves the corrupt-zip reason alone too",
+              doc2.get("unreadable") == before2, doc2.get("unreadable"))
+
+        # A genuinely unrecognized, non-zip format must still be flagged by the
+        # fallback branch exactly as Finding 112 fixed - this fix must not
+        # regress that case back to silently blank.
+        jpg = os.path.join(d, "scanned.jpg")
+        with open(jpg, "wb") as f:
+            f.write(b"\xff\xd8\xff\xe0 not real jpeg bytes, format is all that matters here")
+        doc3 = req.collect_documents([jpg], d)[0]
+        check("a genuinely unflagged, unrecognized format has no reason yet", not doc3.get("unreadable"))
+        req.read_document(doc3, d)
+        check("Finding 112's own fallback still flags a real unrecognized format",
+              bool(doc3.get("unreadable")) and "not a format this can read" in doc3["unreadable"], doc3.get("unreadable"))
+
+
 def check_docx_zip_bomb_guard_caps_python_docx_parse():
     print("\nStanding review (2026-11-09): docx_text() opens a .docx (itself a zip "
           "container) directly via python-docx, a SEPARATE path from collect_documents()'s "
@@ -590,6 +642,7 @@ def main():
     check_combined_bulletin_detection()
     check_person_registration_detection()
     check_zip_decompression_bomb_is_capped()
+    check_zip_unreadable_reason_survives_read_document()
     check_docx_zip_bomb_guard_caps_python_docx_parse()
     check_cidb_grade_phrasing_is_detected_not_just_grading()
 
