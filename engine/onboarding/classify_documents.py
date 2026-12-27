@@ -523,6 +523,23 @@ def validate_proposal(data, text, local_ids):
         if f in NUMBER_FIELDS and not isinstance(value, (int, float)):
             warnings.append(f"'{value}' isn't a number; check it.")
             value, verified = None, False
+        # QA pass, 2026-12-27 (standing review, CV/intake rotation): a
+        # negative cover_zar/project_value_rm (an OCR'd hyphen/line-wrap
+        # artifact, an accounting-style parenthesised figure the model read
+        # as negative, or a plain hallucination) passed the check just above
+        # unchanged - `isinstance(-5000000.0, (int, float))` is True, so a
+        # real rand amount can never legitimately be negative, but nothing
+        # here said so. Reproduced directly: an invented "-R5,000,000" PI
+        # cover amount, whose quote genuinely appears in the document text,
+        # came back `verified=True` with zero warning - pre-ticked on the
+        # review screen as a confirmed negative insurance limit. This is the
+        # identical "stored and used elsewhere, guarded only on one sibling"
+        # shape as extract_cv_fields.py's own project value_rm field two
+        # lines over in that file (`v >= 0` gate, long-standing there) - this
+        # module's structurally identical NUMBER_FIELDS check never got it.
+        if f in NUMBER_FIELDS and isinstance(value, (int, float)) and value < 0:
+            warnings.append(f"'{value}' is negative, which isn't a real rand amount; check it.")
+            value, verified = None, False
         if value is not None:
             fields[f] = {"value": value, "evidence": evidence, "verified": verified, "warnings": warnings}
 

@@ -316,6 +316,22 @@ def test_bank_insurance_iso_and_experience():
     check(prop["fields"]["project_value_rm"]["value"] == 120 and prop["fields"]["client_name"]["verified"],
           "reference letter fields verified")
 
+    # Finding 656: a negative cover_zar/project_value_rm (an OCR'd hyphen,
+    # an accounting-style parenthesised figure, or a plain hallucination) is
+    # not a real rand amount - dropped and flagged, never left verified.
+    neg_text = "PROFESSIONAL INDEMNITY INSURANCE\nInsurer: Test Insurance Co\nPolicy number: PI-9988\n" \
+               "Limit of indemnity: -R5,000,000\nPeriod to: 2027-01-01\n"
+    neg_answer = {"document_kind": "pi_insurance_certificate", "document_kind_reason": "PI schedule.",
+                  "fields": {**{f: {"value": None, "evidence": None} for f in cd.ALL_FIELDS},
+                             "insurer": {"value": "Test Insurance Co", "evidence": "Insurer: Test Insurance Co"},
+                             "policy_number": {"value": "PI-9988", "evidence": "Policy number: PI-9988"},
+                             "cover_zar": {"value": "-5000000", "evidence": "Limit of indemnity: -R5,000,000"},
+                             "expiry_date": {"value": "2027-01-01", "evidence": "Period to: 2027-01-01"}},
+                  "parse_problems": []}
+    neg_prop, _ = cd.validate_proposal(neg_answer, neg_text, [])
+    check("cover_zar" not in neg_prop["fields"],
+          "negative cover_zar dropped (not stored verified, unlike before this fix)")
+
 
 def test_unrouted_kinds():
     print("3e. professional_registration_other and unknown: never auto-routed")
