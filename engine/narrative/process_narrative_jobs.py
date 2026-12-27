@@ -170,7 +170,25 @@ def fail_stale_jobs(url, key, now=None):
     case). Added, matching that sibling pattern exactly. Also added
     company_id to the malformed-date alert's own context, the same gap
     Finding 186 found in extract_cv_fields.py's sibling and fixed there -
-    never swept into this file."""
+    never swept into this file.
+
+    Standing review, 2026-12-27 (worker/job-queue rotation, Finding 647's
+    own sibling gap, deliberately left out of that pass to avoid colliding
+    with Finding 458/PR #254's in-flight diff on this exact write): this
+    SELECT-then-PATCH sweep has no lock between the two - two concurrent
+    fail_stale_jobs() runs (a hosted --loop worker and another invocation
+    overlapping, the same realistic overlap this file's own claim_job() and
+    migration 0130 already establish as real for this bridge) can both
+    SELECT the identical stale row before either one's PATCH lands. The
+    status=eq.generating filter below already stops the SECOND run's write
+    from clobbering anything - that race was already closed - but this run
+    still unconditionally printed "[failed]" and fired an "error"-severity
+    alert claiming IT marked the job failed, even though its own write
+    matched zero rows and did nothing. That is a false, duplicate alert:
+    whoever reads system_alerts sees two "worker died mid-job" errors for
+    one real incident. Skip quietly instead - the row is already in
+    whatever state the other run (or a legitimate completion) left it in,
+    and that run already alerted on it."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     cutoff = now - datetime.timedelta(minutes=STALE_AFTER_MINUTES)
     stuck = supabase_request_all(url, key, "narrative_documents?status=eq.generating&select=*")
@@ -187,11 +205,15 @@ def fail_stale_jobs(url, key, now=None):
                                                       "started_at": started})
             continue
         if started_dt < cutoff:
-            supabase_request(
+            updated = supabase_request(
                 url, key, "PATCH", f"narrative_documents?id=eq.{job['id']}&status=eq.generating",
                 {"status": "failed", "error_message": "Worker stopped responding partway through generation - request again.",
                  "completed_at": _now_iso()},
             )
+            if not updated:
+                print(f"[skipped] {job['id']}: no longer 'generating' by the time this sweep's own write ran "
+                      "(already resolved elsewhere) - not re-alerting")
+                continue
             print(f"[failed] {job['id']}: stale 'generating' since {started}")
             system_alerts.record("narrative", f"A narrative document job was stuck in 'generating' for over "
                                               f"{STALE_AFTER_MINUTES} minutes (the worker died mid-job) and was "
