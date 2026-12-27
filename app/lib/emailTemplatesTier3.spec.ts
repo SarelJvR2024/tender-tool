@@ -63,4 +63,25 @@ describe("founderDailyDigestEmail", () => {
     const failed = founderDailyDigestEmail({ ...base, scoutBacklogCount: null });
     expect(failed.html).toContain("couldn't be read this run");
   });
+
+  // Real bug found this pass: the subject line's own fallback only checked
+  // closingWithin48h/scoutBacklogCount for null - the exact 2 of the 4
+  // counts it quotes directly - but founderDailyDigestEmail's `anyMetricFailed`
+  // (used for the HTML warning banner and the body's own text) checks all 4.
+  // So when ONLY newSignupsLast24h or activeSubscriptions failed to load
+  // (closingWithin48h/scoutBacklogCount both genuinely loaded), the subject
+  // line - what Sarel sees in his inbox list WITHOUT opening the email -
+  // confidently states "3 closing in 48h, 1 flagged" with no hint anything
+  // failed, while the body he'd only see by opening it correctly shows
+  // "Couldn't load" and the red warning banner. A founder skimming his inbox
+  // from the subject line alone has no way to know a metric silently failed.
+  it("falls back the subject line even when only an UNQUOTED metric (new signups / active subscriptions) failed to load", () => {
+    const signupsFailed = founderDailyDigestEmail({ ...base, newSignupsLast24h: null });
+    expect(signupsFailed.subject).toContain("some metrics couldn't load");
+    expect(signupsFailed.subject).not.toContain("3 closing in 48h, 1 flagged");
+
+    const subscriptionsFailed = founderDailyDigestEmail({ ...base, activeSubscriptions: null });
+    expect(subscriptionsFailed.subject).toContain("some metrics couldn't load");
+    expect(subscriptionsFailed.subject).not.toContain("3 closing in 48h, 1 flagged");
+  });
 });
