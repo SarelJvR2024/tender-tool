@@ -242,6 +242,68 @@ def test_fail_stale_jobs_marks_old_generating_jobs_failed_and_leaves_fresh_ones_
           ALERTS[1]["p_context"].get("company_id") == "c-corrupt", ALERTS)
 
 
+class AlreadyResolvedBeforeWrite(FakeDB):
+    """Models the exact TOCTOU window fail_stale_jobs() itself has: TWO
+    concurrent sweeps (a hosted --loop worker and another invocation
+    overlapping - the same realistic overlap this bridge's own claim_job()
+    docstring and migration 0130 already establish as real) both GET the
+    same stale row before either one's PATCH lands. The first sweep's PATCH
+    (not modelled here - this fake starts AFTER it already landed) flips
+    the row to 'failed'; THIS sweep's own GET had already returned the
+    pre-flip 'generating' snapshot (frozen into `self.rows` at
+    construction), so it still tries to write it - but the real row
+    (`live_rows`, matching the OTHER sweep's own view of the table) is
+    already 'failed' by the time this PATCH's own status=eq.generating
+    filter is evaluated, so it correctly matches nothing."""
+    def __init__(self, stale_snapshot, live_rows):
+        super().__init__({"narrative_documents": stale_snapshot})
+        self.live_rows = live_rows
+
+    def __call__(self, url, key, method, path, body=None):
+        self.calls.append((method, path, body))
+        resource, _, qs = path.partition("?")
+        if resource != "narrative_documents":
+            raise ValueError(f"AlreadyResolvedBeforeWrite only models narrative_documents, got {resource}")
+        if method == "GET":
+            return [dict(r) for r in self.tables["narrative_documents"]]  # the frozen, already-stale snapshot
+        if method == "PATCH":
+            matched = [r for r in self.live_rows if _row_matches(r, _parse_filters(qs))]
+            for r in matched:
+                r.update(body)
+            return matched
+        raise ValueError(f"AlreadyResolvedBeforeWrite does not support {method}")
+
+
+def test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row():
+    print("fail_stale_jobs(): a SECOND, concurrent sweep whose own GET raced ahead of the FIRST "
+          "sweep's write must not log '[failed]' or fire its own duplicate 'was marked failed' "
+          "alert when its own PATCH (correctly blocked by the status=eq.generating filter) matches "
+          "nothing - the status filter already stops the WRITE from clobbering anything, but the "
+          "ALERT used to fire unconditionally regardless of whether this sweep's own write actually "
+          "did anything (Finding 647's own sibling gap, never swept into this bridge)")
+    now = datetime.datetime(2026, 12, 27, 12, 0, tzinfo=datetime.timezone.utc)
+    stale = (now - datetime.timedelta(minutes=45)).isoformat()  # past STALE_AFTER_MINUTES=30
+    # This sweep's own GET already returned this row as 'generating' (frozen below);
+    # by the time this sweep's PATCH actually runs, the FIRST sweep has already
+    # resolved the real row to 'failed'.
+    stale_snapshot = [{"id": "job-raced", "company_id": "co-raced", "status": "generating", "started_at": stale}]
+    live_rows = [{"id": "job-raced", "company_id": "co-raced", "status": "failed", "started_at": stale,
+                 "completed_at": "2026-12-27T10:00:00Z", "error_message": "already handled by the other sweep"}]
+    db = AlreadyResolvedBeforeWrite(stale_snapshot, live_rows)
+    ALERTS.clear()
+    original = pnj.supabase_request
+    pnj.supabase_request = db
+    try:
+        pnj.fail_stale_jobs("url", "key", now=now)
+    finally:
+        pnj.supabase_request = original
+    check("this sweep's own no-op write fires no alert at all (the other sweep's own write already "
+          "alerted on the real incident)", len(ALERTS) == 0, ALERTS)
+    check("the real row, already resolved by the other sweep, is left exactly as that sweep left it "
+          "(not re-touched by this sweep's own no-op write)",
+          live_rows[0]["error_message"] == "already handled by the other sweep", live_rows[0])
+
+
 def test_process_one_happy_path_writes_ready_with_every_generation_field():
     db = FakeDB({
         "narrative_documents": [{"id": "job-1", "status": "requested"}],
@@ -583,6 +645,7 @@ def main():
     test_claim_job_is_atomic_a_second_claim_on_the_same_row_fails()
     test_claim_job_defers_not_fails_when_a_different_company_already_holds_the_same_tender_kind_slot()
     test_fail_stale_jobs_marks_old_generating_jobs_failed_and_leaves_fresh_ones_alone()
+    test_fail_stale_jobs_does_not_double_alert_when_another_sweep_already_resolved_the_row()
     test_process_one_happy_path_writes_ready_with_every_generation_field()
     test_process_one_transient_error_requeues_quietly_but_setup_error_requeues_and_raises()
     test_main_once_with_nothing_queued_prints_a_quiet_prefixed_line()
