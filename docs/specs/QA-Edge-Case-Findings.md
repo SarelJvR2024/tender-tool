@@ -20074,3 +20074,66 @@ Confirmed exhaustively, not just for these six: grepped every table name this aw
 **Numbering note.** `git fetch origin main` at the start of this pass → HEAD still `d85efd27` (unchanged). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **483**. Highest Finding number claimed by any open PR, checked live (titles AND bodies - Finding 520 is named only in PR #352's own body, not its title) → **520** (PR #352). **521 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `d85efd27`; re-ran both checks → unchanged; no collision.
 
 **Backlog status.** No new standing item opened - fixed, not deferred. Not a new instance of any family already running this window (the stable-pagination tie-breaker thread was explicitly confirmed already-closed for this exact file, per its own in-code comment, before looking elsewhere) - a distinct bug class: an unguarded per-item write inside a documented "one bad item never fails the batch" module, the one place that module's own repeatedly-stated design discipline wasn't actually followed. Worth a forward note: the same angle (grep a module's own stated "never fails the batch"/"degrades gracefully" claims, then check every write loop actually has the try/except to back it up) may be worth re-applying to other batch CLIs across `engine/` in a future lap, rather than assuming a module's own docstring claims are already true everywhere in it.
+
+---
+
+### Finding 659 (CONFIRMED, FIXED): `tender_updates.py`'s `classify_document()` fell back to `direction: "unknown"` for a closing-date change when nothing was on file yet, even when the document's own text stated both its original and new date
+
+**Area:** discovery rotation, 15th lap. `engine/discovery/tender_updates.py`'s `classify_document()`/`find_closing_change()` - the pure classifier that reads a newly-added tender document (addendum, corrigendum, late upload) and says what it is and what it changes; `watch_tender_updates.py`'s `check_tender()` is the one real caller, and both the write-back of a new closing date to `tenders.closing_date` and the urgency/summary shown to a company are gated on this classifier's own `direction` field.
+
+**How this was found.** Read `tender_updates.py` end to end for this lap (unaudited at the Python layer per the dispatch itself - Finding 651 only touched the downstream TypeScript email template, not this module). `classify_document()`'s own direction logic:
+```python
+base = on_file
+if base == new and prev_doc and prev_doc != new:
+    base = prev_doc  # the date on file was already updated; the document says what it was
+direction = "unknown" if not base else "later" if new > base else "earlier" if new < base else "same"
+```
+only ever substitutes the document's own stated previous date (`prev_doc`, captured by the "extended **from** X **to** Y" wording, `CLOSING_CHANGE_RES[3]`) for `base` in the one case where `on_file` already equals the new date (recovering what it used to be, for an already-applied update). It does NOT substitute `prev_doc` when `on_file` is simply `None` - a real, first-class state: `tenders.closing_date` is nullable (every real-schema check across the migrations guards it with `is not null`, e.g. `0001_init_schema.sql`-descended tables through `0146_accept_closing_date_unstated_time_default.sql`), and a tender can genuinely reach `watch_tender_updates.py`'s `check_tender()` (which reads `closing_on_file = tender.get("closing_date")` straight off the row, line ~446) with none on file yet - a newly-discovered tender, or a source that doesn't carry a closing date at all. When `on_file` is `None`, `base` stays `None` even though the document itself explicitly states its own original date, and `direction` falls through to `"unknown"` - silently throwing away information the document plainly states.
+
+**Confirmed real and reproduced by actually running the code, not just reading it.** Two cases, both using real South African addendum wording from this file's own docstring style:
+```python
+tu.classify_document("Addendum 3.pdf",
+    "ADDENDUM NO. 3\nBidders are advised that the closing date has been extended "
+    "from 26 October 2026 to 06 November 2026 at 11:00 AM.", "text", None, None)
+# -> direction "unknown" (should be "later" - the document says so itself)
+
+tu.classify_document("Addendum 4.pdf",
+    "ADDENDUM NO. 4\nBidders are advised that the closing date has been amended "
+    "from 20 November 2026 to 10 November 2026 at 11:00 AM.", "text", None, None)
+# -> direction "unknown", urgency "high" (should be "earlier"/"critical" - the
+#    closing date was brought FORWARD, Sarel's own stated top concern: "that
+#    might also allow someone to tender for something if they have more time"
+#    - and its inverse, less time, which is exactly this case)
+```
+Both ran with `closing_on_file=None` (the realistic "nothing on file yet" state) and both got `direction: "unknown"` even though `prev_doc` (`previous_in_document`) was correctly extracted in both cases - the information was captured, then thrown away by the `base` computation.
+
+**Why this is reachable in production, not just a contrived input.** `watch_tender_updates.py` line ~464 gates the write-back of a genuine new closing date on `direction`:
+```python
+if cd and cd["listing_agrees"] and cd["direction"] in ("later", "earlier") and listing_closing:
+    apply_closing_date(client, tender, listing_closing)
+```
+With `direction == "unknown"`, this condition is false even when `listing_agrees` is true and the OCDS listing's own `endDate` matches exactly what the document says - so a tender with no closing date on file yet, whose first addendum states one, would never get `tenders.closing_date` populated from this path at all, despite having both document evidence AND independent listing corroboration. Separately, `urgency` (fed into the digest's own sort order and the per-tender "most urgent" rollup, and consumed downstream by the TS `corrigendumAlertEmail()` that Finding 532/651 already touched) is computed from `direction` too (`urgency = "critical"` only when `direction == "earlier"`) - so the single highest-stakes case this whole module exists for (a closing date brought forward, less time to prepare a bid) would be silently downgraded to `"high"`, and the summary line would say only "closing date stated as ..." instead of "brought FORWARD ... less time than planned", for any tender that simply hadn't had a closing date recorded yet when its first addendum arrived.
+
+**Fix.** One additional branch in the `base` computation: when `on_file` is `None` and the document states its own previous date, use that as `base` too (keeping the existing, unrelated "already-applied" branch exactly as it was):
+```python
+base = on_file
+if base == new and prev_doc and prev_doc != new:
+    base = prev_doc  # the date on file was already updated; the document says what it was
+elif base is None and prev_doc:
+    base = prev_doc  # nothing on file yet; the document states its own original date
+```
+No other branch changes - a tender with a real, different `on_file` date that disagrees with the document's own stated "original" keeps preferring the database's own value over the document's claim (unchanged, correct: the DB's recorded fact, not an upload's claim about itself, is the one to trust when they genuinely conflict).
+
+**Verified red-then-green, myself, real test output, real exit codes.** Added two cases to `engine/discovery/test_tender_updates.py`'s Part 1, right after the existing "brought forward" case, using the exact two addenda above.
+- **RED**: `python3 engine/discovery/test_tender_updates.py > /tmp/red_run.txt 2>&1; echo $?` → real exit code **1**, `2 FAILURE(S)` - both new checks failed exactly as predicted (`direction` read back as `"unknown"` in both).
+- **GREEN** (fix applied): same command → real exit code **0**, `ALL PASSED`.
+
+**Regression, run myself, every test file that imports `tender_updates.py` or `watch_tender_updates.py` and exercises this path.** `test_tender_updates.py` (exit 0, ALL PASSED, including Part 2/2b's own synthetic end-to-end watch), `test_watch_tender_updates.py` (exit 0, ALL PASSED), `test_company_profiles.py` (exit 0, 0 failures), `engine/compliance/test_watch_deadlines_urgency.py` (exit 0, 0 failures), `engine/notify/test_digest_live.py` (exit 0, 0 failures), `engine/notify/test_send_digest_emails.py` (exit 0, 0 failures). `test_accept_closing_date_unstated_time.py` needs a scratch Postgres (its own documented usage, a pre-existing environment limitation unrelated to this change) - not run.
+
+**Risk-factor assessment.** No RLS, no migration - `git diff --stat` touches exactly `engine/discovery/tender_updates.py` (2 lines) and its own test file; zero `.sql`. No money/payment path. No hard-stop/disqualification gate. Not a document a company signs/submits - a classification/urgency field on a discovery-watch notification. None of the six named high-risk Python files touched.
+
+**Mandatory open-PR cross-check, done before writing the fix and again immediately before pushing.** `gh api repos/sareljvr2024/tender-tool/pulls` (state=open, fully paginated across all 5 pages, 427 open PRs total: 100+100+100+100+27) plus `gh api search/issues` full-text search (titles AND bodies) for `tender_updates.py`, `classify_document`, `find_closing_change` - every hit read directly: `classify_documents.py`'s (plural, a different, unrelated file) `validate_proposal()`, `watch_tender_updates.py`'s `notify()` (Finding 638, already fixed, a different function), and the TypeScript `corrigendumAlertEmail()` (Findings 532/651, `app/lib/emailTemplatesTier1.ts` - confirmed by reading both PRs' own changed-file lists via `gh api .../pulls/{n}/files`, neither touches any `.py` file). Zero open PR touches `engine/discovery/tender_updates.py` or its test file.
+
+**Numbering note.** `git fetch origin main` at the start of this pass → HEAD `090b07e8` (unchanged from dispatch). `grep -oE "^### Finding [0-9]+" docs/specs/QA-Edge-Case-Findings.md | grep -oE "[0-9]+" | sort -n | tail` → highest real heading on `main` **521**. Full-text search (titles AND bodies) for `"Finding 659"` → 1 hit, PR #606's own body, read directly - its own numbering-verification narrative mentioning "the next number after mine" (660), not a real claim on 659; `"Finding 660"` → 0 hits. **659 confirmed next-free.** Re-checked immediately before pushing: `git fetch origin main` → still `090b07e8`; re-ran both searches → unchanged; no collision.
+
+**Backlog status.** No new standing item opened beyond the required System-Status.md item 100 entry (below) - fixed, not deferred. Not a new instance of the stable-pagination tie-breaker family (511/513/514/515/516/517/520), nor of the per-item-batch-isolation family (521/638/etc.) - a distinct bug class: a content-correctness/date-direction classification bug, a guard (`base == new`) that covers one real "recover the original date" case but not the adjacent, equally real "nothing on file yet" case right next to it.

@@ -160,6 +160,24 @@ def part1():
     check(r3["changes"]["closing_date"]["direction"] == "earlier" and r3["urgency"] == "critical" and "FORWARD" in r3["summary"],
           f"closing date brought forward -> critical ({r3['summary']})")
     check(any("listing" in c for c in r3["changes"].get("caveats", [])) is False, "no listing date -> no listing caveat")
+    # Finding 659: nothing on file yet (a real state - closing_date is
+    # nullable and newly-discovered tenders often have none), but the
+    # document itself states both its own original and new date. The
+    # document's own "from ... to ..." should still establish direction -
+    # it must not fall back to 'unknown' just because there's nothing in
+    # the database yet to compare against.
+    r4 = tu.classify_document("Addendum 3.pdf",
+                               "ADDENDUM NO. 3\nBidders are advised that the closing date has been extended "
+                               "from 26 October 2026 to 06 November 2026 at 11:00 AM.", "text", None, None)
+    cd4 = r4["changes"]["closing_date"]
+    check(cd4["direction"] == "later" and "LATER" in r4["summary"],
+          f"nothing on file, document states its own 26 Oct -> 06 Nov: 'later', not 'unknown' ({cd4['direction']}, {r4['summary']!r})")
+    r5 = tu.classify_document("Addendum 4.pdf",
+                               "ADDENDUM NO. 4\nBidders are advised that the closing date has been amended "
+                               "from 20 November 2026 to 10 November 2026 at 11:00 AM.", "text", None, None)
+    cd5 = r5["changes"]["closing_date"]
+    check(cd5["direction"] == "earlier" and r5["urgency"] == "critical" and "FORWARD" in r5["summary"],
+          f"nothing on file, document states its own 20 Nov -> 10 Nov: 'earlier'/critical, not 'unknown' ({cd5['direction']}, {r5['urgency']}, {r5['summary']!r})")
 
     for name, prev, new in (("dws_wte1062ce_addendum1_ocr", "2026-10-22", "2026-10-27"), ("dws_wte1063ce_addendum1_ocr", "2026-10-21", "2026-10-23")):
         r = tu.classify_document(name + ".pdf", fixture(name), "ocr", "2026-11-04T09:00:00Z", "2026-11-04T09:00:00Z")

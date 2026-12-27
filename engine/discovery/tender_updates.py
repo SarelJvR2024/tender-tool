@@ -261,6 +261,8 @@ def classify_document(title, text, read_basis, closing_on_file=None, listing_clo
         base = on_file
         if base == new and prev_doc and prev_doc != new:
             base = prev_doc  # the date on file was already updated; the document says what it was
+        elif base is None and prev_doc:
+            base = prev_doc  # nothing on file yet; the document states its own original date
         direction = "unknown" if not base else "later" if new > base else "earlier" if new < base else "same"
         changes["closing_date"] = {
             "date": new.isoformat(), "time": t, "quote": quote,
