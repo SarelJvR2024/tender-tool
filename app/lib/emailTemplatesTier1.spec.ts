@@ -71,7 +71,7 @@ describe("printSignCutoffEmail - urgency pill must agree with the subject line (
         submissionType: "physical_box",
         estimatedPrintHours: 20,
         estimatedTransitHours: 4,
-        dispatchStatus: "not_started",
+        dispatchStatus: "not_ready",
       },
     });
     expect(email.subject).toContain("24h");
@@ -94,7 +94,7 @@ describe("printSignCutoffEmail - urgency pill must agree with the subject line (
         submissionType: "physical_box",
         estimatedPrintHours: 2,
         estimatedTransitHours: 2,
-        dispatchStatus: "not_started",
+        dispatchStatus: "not_ready",
       },
     });
     expect(email.subject).toContain("48h");
