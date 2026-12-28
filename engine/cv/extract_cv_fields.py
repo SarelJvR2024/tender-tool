@@ -742,6 +742,19 @@ def validate_proposal(data, text, local_ids):
                 warnings.append(("Start: " if f == "start_date" else "End: ") + w)
         if row["contact_phone"] and _digits(row["contact_phone"]) not in digits_text:
             warnings.append("The referee phone number's digits don't appear in the CV text - check them.")
+            # Without this, `verified` keeps whatever the client/title match above
+            # decided (line ~729) and this warning never changes it - so a project
+            # whose client line matched stays "verified" (ticked by default, no
+            # "Provide - check" pill: cv-review.tsx's defaultChecked={proj.verified
+            # && !dup} and {!proj.verified && <Pill ...>}) even though its own
+            # referee phone number was just flagged as not appearing in the CV at
+            # all. The sibling PERSON-level check a few lines up (ecsa_number/
+            # sacpcmp_number/phone, ~line 697-699) already sets verified = False in
+            # this exact situation; this project-level check was missing the same
+            # line. Reproduced: a project whose client/title matched the CV but
+            # whose contact_phone was hallucinated came back verified=True with the
+            # digit-mismatch warning already in `warnings` - QA pass.
+            verified = False
         row["verified"], row["warnings"] = verified, warnings
         projects.append(row)
 

@@ -297,6 +297,21 @@ def test_validation(docx_path, tmp):
     check(len(prop["projects"]) == 2 and prop["projects"][0]["start_date"] == "2019-03-01"
           and prop["projects"][0]["verified"], "projects kept, month-only start date normalised with a warning")
     check(prop["other_registrations"][0]["verified"], "other registration recorded (no column to save it yet)")
+
+    # Finding 663: a project whose client/title line IS found in the CV (so
+    # `verified` starts True) but whose referee contact_phone is hallucinated
+    # (digits not in the CV at all) must end up verified=False, exactly like
+    # the sibling person-level ecsa_number/sacpcmp_number/phone check a few
+    # lines above already does - cv-review.tsx's "Add this project" checkbox
+    # defaults to ticked, and hides the "Provide - check" pill, purely off
+    # this `verified` flag, so it must agree with `warnings`.
+    phone_bad = json.loads(json.dumps(GOOD_ANSWER))
+    phone_bad["projects"][0]["contact_phone"] = "082 999 1234"  # not in the CV text at all
+    phone_prop, _ = x.validate_proposal(phone_bad, text, ids)
+    bad_proj = phone_prop["projects"][0]
+    check(any("digits" in w for w in bad_proj["warnings"]), "hallucinated referee phone flagged in warnings")
+    check(not bad_proj["verified"], "project with a hallucinated referee phone is NOT left verified=True")
+
     pdf = os.path.join(tmp, "naledi_cv.pdf")
     if os.path.exists(pdf):
         ptext = x.read_cv_text(pdf, tmp)["verify_text"]
