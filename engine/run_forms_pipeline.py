@@ -30,7 +30,25 @@ def specialism_note_from_pack(pack_path):
     except FileNotFoundError:
         return None
 
-    confirmed_person = {kp["position"]: kp["person"] for kp in pack.get("key_persons", [])}
+    # Finding 661 (standing QA/robustness review, SANRAL pack rotation):
+    # key_persons entries have two real, documented shapes - {"position":
+    # <code>, "person": ...} (confirm_pack.py's own output) or {"block_row":
+    # <int>, "person": ...} (a hand-assembled pack.yaml for a combined-tender
+    # scenario where the same position code recurs across bundled contracts
+    # for genuinely different people - confirm_pack.py's one-person-per-code
+    # `selections` map can't express that; fill_tender.py's/fill_conventional.
+    # py's own key_persons loop already branches on `a.get("block_row")` for
+    # exactly this reason). A block_row-only entry has no "position" key at
+    # all - not None, simply absent - so the old `kp["position"]` subscript
+    # raised a raw KeyError here, crashing the whole forms-pipeline step
+    # (and, one level up, assemble_pack.py's whole SANRAL pack build) over
+    # one optional, cosmetic "specialism judgment call" note. A block_row
+    # entry has no position code to compare against suggestions.json (itself
+    # keyed by position code), so it simply can't ever match a specialism
+    # warning - skipped, not an error, the same way a position code that
+    # happens not to appear in suggestions.json already silently doesn't
+    # match today.
+    confirmed_person = {kp["position"]: kp["person"] for kp in pack.get("key_persons", []) if kp.get("position")}
     warned = []
     for position, data in suggestions.get("positions", {}).items():
         confirmed = confirmed_person.get(position)
