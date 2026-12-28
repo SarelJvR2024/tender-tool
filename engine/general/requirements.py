@@ -1122,12 +1122,30 @@ def extract_mandatory_gates(text, returnables):
         # number without its edition year, keeping whichever mention is more
         # specific (carries the edition year) as the shown label.
         base = re.sub(r":\d{4}$", "", full)
+        window = text[max(0, m.start() - GATE_WINDOW): m.end() + GATE_WINDOW]
         if base in iso_by_base:
             existing = iso_by_base[base]
             if len(full) > len(existing["label"]):
                 existing["label"] = full
+            # Finding 662: the standard is often named once in passing (a
+            # Scope of Work paragraph) and only called out as a hard
+            # disqualification gate in a LATER, separate mention (its own
+            # Mandatory Requirements / Disqualification Criteria section,
+            # further than GATE_WINDOW away) - every real ISO corpus sample
+            # behind test_iso_gate_extracted_generically() happens to have
+            # both in the same window, so this never showed up there. Without
+            # this, whichever mention is encountered FIRST decides `fatal`
+            # for the whole standard, even when a later mention is the one
+            # that actually states the disqualification consequence -
+            # silently reporting a genuinely mandatory gate as non-fatal.
+            # Never downgrades an already-fatal gate from an earlier mention.
+            if not existing["fatal"] and GATE_DISQUALIFY_RE.search(window):
+                existing["fatal"] = True
+                existing["quote"] = _quote(text, m.start(), m.end())
+                cure = CURE_WINDOW_RE.search(window)
+                if cure and existing["cure_days"] is None:
+                    existing["cure_days"] = int(cure.group(1))
             continue
-        window = text[max(0, m.start() - GATE_WINDOW): m.end() + GATE_WINDOW]
         fatal = bool(GATE_DISQUALIFY_RE.search(window))
         cure = CURE_WINDOW_RE.search(window)
         gate = {
