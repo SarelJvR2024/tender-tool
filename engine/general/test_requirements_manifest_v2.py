@@ -57,6 +57,54 @@ def test_iso_gate_extracted_generically():
         check("a real cure-window phrase nearby is read as cure_days, not invented", iso[0]["cure_days"] == 5)
 
 
+def test_iso_gate_fatal_upgraded_by_a_later_separated_mention():
+    # Finding 662 (standing QA/robustness review): a real SA tender shape -
+    # the standard named once in passing in Scope of Work (no disqualify
+    # wording nearby), then called out as a hard gate much later in its own
+    # Mandatory Disqualification Criteria section, further apart than
+    # GATE_WINDOW. Before the fix, whichever mention was encountered FIRST
+    # decided `fatal` for the whole standard, so this reported fatal=False
+    # even though the document clearly disqualifies on it.
+    filler = " ".join(["The information security management system covers "
+                        "servers, networks and endpoints used day to day."] * 6)
+    text = (
+        "1. SCOPE OF WORK\n"
+        "The successful bidder will be required to maintain an information "
+        "security management system in line with ISO/IEC 27001:2013 for the "
+        f"duration of the contract. {filler}\n\n"
+        "2. MANDATORY DISQUALIFICATION CRITERIA\n"
+        "Bidders who fail to submit a valid ISO/IEC 27001 certificate with "
+        "their bid will be disqualified and their bids will not be "
+        "considered further."
+    )
+    gates = req.extract_mandatory_gates(text, [])
+    iso = [g for g in gates if g["type"] == "iso_certification"]
+    check("the standard is still extracted once, not duplicated", len(iso) == 1, iso)
+    if iso:
+        check("a later, separated disqualification mention still marks the gate fatal", iso[0]["fatal"] is True, iso[0])
+
+
+def test_iso_gate_fatal_never_downgraded_by_a_later_non_fatal_mention():
+    # The reverse direction must stay untouched: once a mention has marked
+    # the gate fatal, a later, non-disqualifying passing reference to the
+    # same standard must not quietly undo that.
+    filler = " ".join(["The information security management system covers "
+                        "servers, networks and endpoints used day to day."] * 6)
+    text = (
+        "1. MANDATORY DISQUALIFICATION CRITERIA\n"
+        "Bidders who fail to submit a valid ISO/IEC 27001:2013 certificate "
+        f"with their bid will be disqualified. {filler}\n\n"
+        "2. SCOPE OF WORK\n"
+        "The contract also requires ongoing alignment with ISO/IEC 27001 "
+        "practices for the duration of the engagement."
+    )
+    gates = req.extract_mandatory_gates(text, [])
+    iso = [g for g in gates if g["type"] == "iso_certification"]
+    check("the standard is still extracted once", len(iso) == 1, iso)
+    if iso:
+        check("an earlier fatal mention is not downgraded by a later passing one", iso[0]["fatal"] is True, iso[0])
+
+
 def test_generic_named_credential_gate_not_hardcoded_to_any_one_body():
     gates = req.extract_mandatory_gates(CREDENTIAL_GATE_TEXT, [])
     cred = [g for g in gates if g["type"] == "mandatory_credential"]
@@ -202,6 +250,8 @@ def test_no_pricing_signal_at_all_returns_none_not_a_guess():
 
 def main():
     test_iso_gate_extracted_generically()
+    test_iso_gate_fatal_upgraded_by_a_later_separated_mention()
+    test_iso_gate_fatal_never_downgraded_by_a_later_non_fatal_mention()
     test_generic_named_credential_gate_not_hardcoded_to_any_one_body()
     test_no_gate_language_means_no_gates()
     test_jv_gate_surfaces_the_same_returnable_fact_not_a_second_read()
