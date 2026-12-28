@@ -126,7 +126,7 @@ export function printSignCutoffEmail(opts: {
 
   const html = layout(
     `
-      <p style="margin:0 0 12px;">${pill(urgent ? "48H CUTOFF" : "PRINT & SIGN CUTOFF", urgent ? "urgent" : "warning")}</p>
+      <p style="margin:0 0 12px;">${pill(urgent ? "24H CUTOFF" : "48H CUTOFF", urgent ? "urgent" : "warning")}</p>
       ${tenderHeader({ reference: opts.reference, title: opts.tenderTitle, buyerShortName: opts.buyerShortName })}
       ${infoCard([
         { label: "Official closing", value: escapeHtml(formatSastDateTime(opts.closingDateTime) ?? opts.closingDateTime) },
